@@ -750,24 +750,9 @@ if "ultimo_toast" not in st.session_state:
     st.session_state.ultimo_toast = None
 
 # ==============================================================================
-# 5. INTERCEPCIÓN DE CLICS EN EL MAPA Y PRESERVACIÓN EXACTA DE ZOOM / CENTRO
+# 5. INTERCEPCIÓN DE CLICS EN EL MAPA (SIN RERUNS POR PAN/ZOOM PARA CERO PARPADEO)
 # ==============================================================================
 estado_previo_mapa = st.session_state.get("mapa_folium")
-
-# Conservar encuadre exacto (centro y zoom) del viewport al interactuar o pintar
-if estado_previo_mapa and not st.session_state.get("_skip_viewport_sync", False):
-    prev_center = estado_previo_mapa.get("center")
-    prev_zoom = estado_previo_mapa.get("zoom")
-    if isinstance(prev_center, dict) and "lat" in prev_center and "lng" in prev_center:
-        try:
-            st.session_state.map_center = [float(prev_center["lat"]), float(prev_center["lng"])]
-        except Exception:
-            pass
-    if prev_zoom is not None:
-        try:
-            st.session_state.map_zoom = float(prev_zoom)
-        except Exception:
-            pass
 
 if estado_previo_mapa and estado_previo_mapa.get("last_active_drawing"):
     dibujo_activo = estado_previo_mapa["last_active_drawing"]
@@ -1643,9 +1628,12 @@ else:
     tile_url = "https://mt1.google.com/vt/lyrs=m&hl=es&x={x}&y={y}&z={z}"
     tile_attr = "Cartografía HD &copy; Google Maps / SullApps GIS"
 
+# Mantener location/zoom_start estáticos en folium.Map para que streamlit-folium
+# no regenere ni parpadee el iframe en cada rerun; los saltos programáticos
+# (búsqueda, filtro o reset) se aplican vía center/zoom de st_folium.
 mapa = folium.Map(
-    location=st.session_state.map_center,
-    zoom_start=st.session_state.map_zoom,
+    location=CENTRO_DEFECTO,
+    zoom_start=7,
     tiles=None,
     max_zoom=20,
 )
@@ -1941,15 +1929,21 @@ else:
         "📍 **Coordenadas Activas:** Tocá un área en el mapa, usá el listado rápido inferior o buscá por enlace/coordenadas en el menú lateral."
     )
 
-# Renderizado de Folium ultra fluido con bloqueo exacto de zoom/centro
-st_folium(
-    mapa,
-    key="mapa_folium",
-    width=None,
-    use_container_width=True,
-    height=600,
-    returned_objects=["last_active_drawing", "last_clicked", "center", "zoom"],
-)
+# Renderizado de Folium sin parpadeo: NO pedir center/zoom en returned_objects
+# evita que cada pan o zoom dispare un rerun de Streamlit. Solo enviamos center/zoom
+# explícitamente cuando hubo una búsqueda, selección o reset programático.
+_folium_kwargs = {
+    "key": "mapa_folium",
+    "width": None,
+    "use_container_width": True,
+    "height": 600,
+    "returned_objects": ["last_active_drawing", "last_clicked"],
+}
+if st.session_state.get("_skip_viewport_sync", False):
+    _folium_kwargs["center"] = st.session_state.map_center
+    _folium_kwargs["zoom"] = st.session_state.map_zoom
+
+st_folium(mapa, **_folium_kwargs)
 st.session_state._skip_viewport_sync = False
 
 # ==============================================================================
