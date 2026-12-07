@@ -788,9 +788,12 @@ if estado_previo_mapa and estado_previo_mapa.get("last_active_drawing"):
             st.session_state.ultimo_nombre_area = nombre_clic
 
         color_actual = st.session_state.get("color_activo_hex", "#2B5B84")
+        modo_pintar_activo = st.session_state.get("modo_pintar_activo", False)
         modo_clic = st.session_state.get("modo_clic_mapa", "🖌️ Pintar / Recolorear")
         if nombre_clic:
-            if modo_clic.startswith("🧹"):
+            if not modo_pintar_activo:
+                st.session_state.ultimo_toast = f"ℹ️ Área consultada: {nombre_clic} ({operador_clic})"
+            elif modo_clic.startswith("🧹"):
                 if nombre_clic in st.session_state.areas_pintadas:
                     del st.session_state.areas_pintadas[nombre_clic]
                     st.session_state._sync_multiselect_nonce += 1
@@ -1354,154 +1357,12 @@ with st.sidebar:
 
     st.divider()
 
-    # --- SELECTOR DE TEMA DEL MAPA (SIN API KEY / ZOOM PROFUNDO HD SIN CORTES) ---
-    st.header("🌓 Tema Visual del Mapa")
-    MAP_THEME_OPTIONS = [
-        "Claro (Mapa Corporativo)",
-        "Oscuro (Noche Ejecutiva)",
-        "Satélite Híbrido (Yacimientos & Rutas HD)",
-        "Terreno & Relieve (Topográfico)",
-    ]
-    if st.session_state.get("map_theme") not in MAP_THEME_OPTIONS:
-        st.session_state.map_theme = "Claro (Mapa Corporativo)"
-
-    st.radio(
-        "Capa base del mapa:",
-        options=MAP_THEME_OPTIONS,
-        key="map_theme",
-        help="Capas cartográficas de alta resolución (hasta Zoom 20) sin límite de acercamiento.",
-    )
-
-    st.divider()
-
-    # --- PINCEL DE SELECCIÓN CON PALETA PROFESIONAL Y COLOR PERSONALIZADO ---
-    st.header("🎨 Pincel de Selección")
-    st.radio(
-        "Modo al tocar el mapa:",
-        options=["🖌️ Pintar / Recolorear", "🧹 Borrar con clic"],
-        key="modo_clic_mapa",
-        horizontal=True,
-    )
-
-    opciones_paleta = (
-        list(PALETA_PROFESIONAL.keys())
-        + list(st.session_state.paleta_personalizada.keys())
-        + ["Color personalizado..."]
-    )
-    pending_preset = st.session_state.pop("_pending_preset_color", None)
-    if pending_preset and pending_preset in opciones_paleta:
-        st.session_state.preset_color_pincel = pending_preset
-    if st.session_state.get("preset_color_pincel") not in opciones_paleta:
-        st.session_state.preset_color_pincel = opciones_paleta[0]
-
-    st.selectbox(
-        "Tono profesional:",
-        options=opciones_paleta,
-        key="preset_color_pincel",
-        on_change=on_preset_color_change,
-        help="Colores ejecutivos calibrados para cartografía técnica y reportes PDF.",
-    )
-
-    if st.session_state.get("preset_color_pincel") == "Color personalizado...":
-        cp_key = f"color_picker_pincel_{st.session_state.get('_cp_nonce', 0)}"
-        picked_hex = st.color_picker(
-            "Elegí tu color personalizado:",
-            value=st.session_state.color_activo_hex,
-            key=cp_key,
-            on_change=on_custom_color_change,
-        )
-        if picked_hex:
-            st.session_state.color_activo_hex = picked_hex
-
-        c_save_n, c_save_b = st.columns([2, 1])
-        with c_save_n:
-            nombre_tono = st.text_input(
-                "Nombre opcional:",
-                placeholder="Ej: YPF Custom",
-                key="custom_tone_name",
-                label_visibility="collapsed",
-            )
-        with c_save_b:
-            if st.button("💾 Guardar", key="btn_save_custom_tone", use_container_width=True):
-                hex_val = st.session_state.color_activo_hex.upper()
-                label_tono = (nombre_tono or "").strip() or f"Personalizado ({hex_val})"
-                etiqueta_final = label_tono if label_tono.startswith("★") else f"★ {label_tono} ({hex_val})"
-                st.session_state.paleta_personalizada[etiqueta_final] = hex_val
-                destino = _guardar_paleta_personalizada(
-                    st.session_state.paleta_personalizada,
-                    nuevo_nombre=etiqueta_final,
-                    nuevo_hex=hex_val,
-                )
-                st.session_state._pending_preset_color = etiqueta_final
-                st.session_state.ultimo_toast = (
-                    f"🎨 Tono guardado en Supabase: {etiqueta_final}"
-                    if destino == "supabase"
-                    else f"🎨 Tono guardado: {etiqueta_final}"
-                )
-                st.rerun()
-
-    color_activo_actual = st.session_state.get("color_activo_hex", "#2B5B84")
-    st.markdown(
-        f"""
-        <div class="pm-swatch-box">
-            <span class="pm-swatch-dot" style="background:{color_activo_actual};"></span>
-            <span>Pincel activo: <b>{color_activo_actual.upper()}</b></span>
-        </div>
-        """,
-        unsafe_allow_html=True,
-    )
-
-    num_pintadas = len(st.session_state.areas_pintadas)
-    if num_pintadas > 0:
-        st.caption(f"🖌️ Áreas pintadas activas: **{num_pintadas}**")
-        if st.button("🗑️ Despintar todas las áreas", use_container_width=True):
-            st.session_state.areas_pintadas = {}
-            st.session_state._sync_multiselect_nonce += 1
-            st.rerun()
-
-    st.divider()
-
-    # --- BASES FIJAS SULLAIR ---
-    st.header("🏢 Bases Sullair (Fijas)")
-    for p in puntos_fijos:
-        col_b1, col_b2 = st.columns([3, 1])
-        with col_b1:
-            st.write(f"🟢 **{p['nombre']}**")
-        with col_b2:
-            if st.button("📍 Ir", key=f"btn_ir_{p['id']}"):
-                st.session_state._skip_viewport_sync = True
-                st.session_state.map_center = [p["lat"], p["lon"]]
-                st.session_state.map_zoom = 13
-                st.session_state.ultimas_coordenadas = (p["lat"], p["lon"])
-                st.session_state.ultima_operadora = "Sullair Argentina"
-                st.session_state.ultimo_nombre_area = p["nombre"]
-                st.rerun()
-
-    st.divider()
-
-    # --- FILTROS DE ÁREAS Y OPERADORAS ---
-    st.header("🔎 Filtros del Mapa")
-    lista_areas = ["TODAS"] + sorted(gdf_completo[COL_NOMBRE].dropna().astype(str).unique().tolist())
-    lista_operadoras = ["TODAS"] + sorted(gdf_completo[COL_OPERADORA].dropna().astype(str).unique().tolist())
-
-    pending_area = st.session_state.pop("_pending_area_elegida", None)
-    if pending_area and pending_area in lista_areas:
-        st.session_state.area_elegida = pending_area
-    pending_op = st.session_state.pop("_pending_operadora_elegida", None)
-    if pending_op and pending_op in lista_operadoras:
-        st.session_state.operadora_elegida = pending_op
-
-    st.selectbox("Iluminar un Área específica:", lista_areas, key="area_elegida", on_change=on_area_change)
-    st.selectbox("Iluminar por Empresa operadora:", lista_operadoras, key="operadora_elegida", on_change=on_operadora_change)
-
-    st.divider()
-
-    # --- BÚSQUEDA DE COORDENADAS Y ENLACES ---
-    st.header("📍 Buscar Coordenadas")
+    # --- 1. BÚSQUEDA DE COORDENADAS Y ENLACES (PRIORIDAD #1) ---
+    st.markdown("### 📍 Buscar Link o Coordenadas")
     c_inp, c_go = st.columns([3.2, 1])
     with c_inp:
         st.text_input(
-            "Pegá un link de Maps o coordenadas (GMS o Decimales):",
+            "Link de Maps, GMS o Decimales:",
             key="input_coords",
             on_change=programar_busqueda,
             placeholder="https://maps.app.goo.gl/... o -38.33, -68.82",
@@ -1531,18 +1392,179 @@ with st.sidebar:
 
     st.divider()
 
-    # --- INFORMACIÓN DEL POLÍGONO CLIQUEADO ---
-    st.header("📄 Información del Área")
+    # --- 2. SELECCIÓN DE ÁREAS Y OPERADORAS (PRIORIDAD #2) ---
+    st.markdown("### 🔎 Selección de Áreas")
+    lista_areas = ["TODAS"] + sorted(gdf_completo[COL_NOMBRE].dropna().astype(str).unique().tolist())
+    lista_operadoras = ["TODAS"] + sorted(gdf_completo[COL_OPERADORA].dropna().astype(str).unique().tolist())
+
+    pending_area = st.session_state.pop("_pending_area_elegida", None)
+    if pending_area and pending_area in lista_areas:
+        st.session_state.area_elegida = pending_area
+    pending_op = st.session_state.pop("_pending_operadora_elegida", None)
+    if pending_op and pending_op in lista_operadoras:
+        st.session_state.operadora_elegida = pending_op
+
+    st.selectbox("Área específica:", lista_areas, key="area_elegida", on_change=on_area_change)
+    st.selectbox("Empresa operadora:", lista_operadoras, key="operadora_elegida", on_change=on_operadora_change)
+
+    # --- BOTÓN ACTIVAR / DESACTIVAR MODO PINTAR ---
+    if "modo_pintar_activo" not in st.session_state:
+        st.session_state.modo_pintar_activo = False
+
+    pintar_on = st.session_state.modo_pintar_activo
+    btn_pintar_label = "🎨 Pintar Áreas: ACTIVADO" if pintar_on else "ℹ️ Solo Info (Activar Pincel)"
+    if st.button(
+        btn_pintar_label,
+        key="btn_toggle_pintar",
+        use_container_width=True,
+        type="primary" if pintar_on else "secondary",
+        help="Activá para pintar/despintar áreas al hacer clic en el mapa. Desactivado = solo muestra información del área."
+    ):
+        st.session_state.modo_pintar_activo = not pintar_on
+        st.rerun()
+
+    if pintar_on:
+        color_activo_actual = st.session_state.get("color_activo_hex", "#2B5B84")
+        st.markdown(
+            f"""
+            <div class="pm-swatch-box">
+                <span class="pm-swatch-dot" style="background:{color_activo_actual};"></span>
+                <span>Pincel activo: <b>{color_activo_actual.upper()}</b></span>
+            </div>
+            """,
+            unsafe_allow_html=True,
+        )
+    else:
+        st.caption("ℹ️ Clic en el mapa = solo consulta info del área (sin pintar).")
+
+    num_pintadas = len(st.session_state.areas_pintadas)
+    if num_pintadas > 0:
+        c_p1, c_p2 = st.columns([1.4, 1.6])
+        with c_p1:
+            st.caption(f"🖌️ Pintadas: **{num_pintadas}**")
+        with c_p2:
+            if st.button("🗑️ Limpiar pintadas", use_container_width=True):
+                st.session_state.areas_pintadas = {}
+                st.session_state._sync_multiselect_nonce += 1
+                st.rerun()
+
+    st.divider()
+
+    # --- 3. INFORMACIÓN DEL POLÍGONO CLIQUEADO ---
+    st.markdown("### 📄 Información del Área")
     info_placeholder = st.empty()
     if not estado_previo_mapa or not estado_previo_mapa.get("last_active_drawing"):
-        info_placeholder.info("👈 Hacé clic en un polígono del mapa para ver toda su data acá.")
+        info_placeholder.info("👈 Hacé clic en un área del mapa para ver toda su información acá.")
     else:
         props_clicked = estado_previo_mapa["last_active_drawing"].get("properties", {})
         items_str = [(str(k), str(v) if v is not None else "") for k, v in props_clicked.items()]
         df_props = pd.DataFrame(items_str, columns=["Dato", "Valor"])
         with info_placeholder.container():
             st.success(f"**{props_clicked.get(COL_NOMBRE, 'Área seleccionada')}**")
-            st.dataframe(df_props, hide_index=True, use_container_width=True)
+            st.dataframe(df_props, hide_index=True, use_container_width=True, height=210)
+
+    st.divider()
+
+    # --- 4. BASES SULLAIR (ACCESO RÁPIDO) ---
+    with st.expander("🏢 Bases Sullair (Ir rápido)", expanded=False):
+        for p in puntos_fijos:
+            col_b1, col_b2 = st.columns([3, 1])
+            with col_b1:
+                st.write(f"🟢 **{p['nombre']}**")
+            with col_b2:
+                if st.button("📍 Ir", key=f"btn_ir_{p['id']}"):
+                    st.session_state._skip_viewport_sync = True
+                    st.session_state.map_center = [p["lat"], p["lon"]]
+                    st.session_state.map_zoom = 13
+                    st.session_state.ultimas_coordenadas = (p["lat"], p["lon"])
+                    st.session_state.ultima_operadora = "Sullair Argentina"
+                    st.session_state.ultimo_nombre_area = p["nombre"]
+                    st.rerun()
+
+    # --- 5. CONFIGURACIÓN (TEMA, COLOR DEL PINCEL, PALETA) ---
+    with st.expander("⚙️ Configuración (Tema & Pincel)", expanded=False):
+        st.markdown("**🌓 Tema Visual del Mapa**")
+        MAP_THEME_OPTIONS = [
+            "Claro (Mapa Corporativo)",
+            "Oscuro (Noche Ejecutiva)",
+            "Satélite Híbrido (Yacimientos & Rutas HD)",
+            "Terreno & Relieve (Topográfico)",
+        ]
+        if st.session_state.get("map_theme") not in MAP_THEME_OPTIONS:
+            st.session_state.map_theme = "Claro (Mapa Corporativo)"
+
+        st.radio(
+            "Capa base del mapa:",
+            options=MAP_THEME_OPTIONS,
+            key="map_theme",
+            help="Capas cartográficas de alta resolución (hasta Zoom 20) sin límite de acercamiento.",
+        )
+
+        st.markdown("---")
+        st.markdown("**🎨 Opciones de Pincel**")
+        st.radio(
+            "Acción cuando el pincel está activo:",
+            options=["🖌️ Pintar / Recolorear", "🧹 Borrar con clic"],
+            key="modo_clic_mapa",
+            horizontal=True,
+        )
+
+        opciones_paleta = (
+            list(PALETA_PROFESIONAL.keys())
+            + list(st.session_state.paleta_personalizada.keys())
+            + ["Color personalizado..."]
+        )
+        pending_preset = st.session_state.pop("_pending_preset_color", None)
+        if pending_preset and pending_preset in opciones_paleta:
+            st.session_state.preset_color_pincel = pending_preset
+        if st.session_state.get("preset_color_pincel") not in opciones_paleta:
+            st.session_state.preset_color_pincel = opciones_paleta[0]
+
+        st.selectbox(
+            "Tono profesional:",
+            options=opciones_paleta,
+            key="preset_color_pincel",
+            on_change=on_preset_color_change,
+            help="Colores ejecutivos calibrados para cartografía técnica y reportes PDF.",
+        )
+
+        if st.session_state.get("preset_color_pincel") == "Color personalizado...":
+            cp_key = f"color_picker_pincel_{st.session_state.get('_cp_nonce', 0)}"
+            picked_hex = st.color_picker(
+                "Elegí tu color personalizado:",
+                value=st.session_state.color_activo_hex,
+                key=cp_key,
+                on_change=on_custom_color_change,
+            )
+            if picked_hex:
+                st.session_state.color_activo_hex = picked_hex
+
+            c_save_n, c_save_b = st.columns([2, 1])
+            with c_save_n:
+                nombre_tono = st.text_input(
+                    "Nombre opcional:",
+                    placeholder="Ej: YPF Custom",
+                    key="custom_tone_name",
+                    label_visibility="collapsed",
+                )
+            with c_save_b:
+                if st.button("💾 Guardar", key="btn_save_custom_tone", use_container_width=True):
+                    hex_val = st.session_state.color_activo_hex.upper()
+                    label_tono = (nombre_tono or "").strip() or f"Personalizado ({hex_val})"
+                    etiqueta_final = label_tono if label_tono.startswith("★") else f"★ {label_tono} ({hex_val})"
+                    st.session_state.paleta_personalizada[etiqueta_final] = hex_val
+                    destino = _guardar_paleta_personalizada(
+                        st.session_state.paleta_personalizada,
+                        nuevo_nombre=etiqueta_final,
+                        nuevo_hex=hex_val,
+                    )
+                    st.session_state._pending_preset_color = etiqueta_final
+                    st.session_state.ultimo_toast = (
+                        f"🎨 Tono guardado en Supabase: {etiqueta_final}"
+                        if destino == "supabase"
+                        else f"🎨 Tono guardado: {etiqueta_final}"
+                    )
+                    st.rerun()
 
     st.divider()
 
