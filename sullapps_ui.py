@@ -141,6 +141,15 @@ def verify_sullapps_sso(max_age_seconds: int = 86400) -> dict | None:
     """
     cached = st.session_state.get("_sullapps_sso_payload")
     if isinstance(cached, dict) and cached.get("username"):
+        try:
+            qp_av = str(st.query_params.get("sso_avatar", "")).strip()
+            qp_col = str(st.query_params.get("sso_avatar_color", "")).strip()
+            if qp_av:
+                cached["avatar_url"] = qp_av
+            if qp_col:
+                cached["avatar_color"] = qp_col
+        except Exception:
+            pass
         st.session_state.pop("_sullapps_sso_error", None)
         return cached
 
