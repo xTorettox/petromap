@@ -45,6 +45,17 @@ from sullapps_ui import (
     render_sullapps_portal_notice,
 )
 
+from services.fleet_store import load_equipment, load_fixed_facilities, load_sync_meta
+from services.hp_kml_sync import sync_hp_kml_to_store
+from services.geo_helpers import FAMILY_NAMES, compute_staleness_alerts
+from services.fleet_ui import (
+    add_fleet_and_bases_layers_to_map,
+    render_admin_fleet_tab,
+    render_alerts_tab,
+    render_collaborative_tab,
+    render_icon_legend_strip,
+)
+
 _PETROMAPS_DIR = os.path.dirname(os.path.abspath(__file__))
 _PETROMAPS_LOGO_PATH = os.path.join(_PETROMAPS_DIR, "assets", "logo_petromaps.png")
 _SULLAIR_LOGO_PATH = (
@@ -1407,6 +1418,60 @@ with st.sidebar:
     st.selectbox("Área específica:", lista_areas, key="area_elegida", on_change=on_area_change)
     st.selectbox("Empresa operadora:", lista_operadoras, key="operadora_elegida", on_change=on_operadora_change)
 
+    # --- 2B. CAPAS DE FLOTAS, EQUIPOS Y BASES SULLAIR ---
+    @st.cache_data(ttl=1800, show_spinner=False)
+    def _auto_sync_hp_startup(_nonce: int = 0) -> dict:
+        return sync_hp_kml_to_store(gdf=gdf_completo, col_nombre=COL_NOMBRE, col_operadora=COL_OPERADORA)
+
+    _hp_startup_meta = _auto_sync_hp_startup(st.session_state.get("_hp_sync_nonce", 0))
+    equipment_all = load_equipment()
+    fixed_facilities_all = load_fixed_facilities()
+    alerts_live = compute_staleness_alerts(equipment_all)
+
+    with st.expander("🚜 Capas de Flotas y Bases Sullair", expanded=True):
+        show_sullair_bases = st.toggle("🏢 Bases Sullair Argentina", value=True, key="tog_sullair_bases")
+        show_fixed_facilities = st.toggle("🏭 Plantas Fijas (PTC/PTG/CPF/EPF/Satélite)", value=True, key="tog_fixed_facilities")
+        show_future_new = st.toggle("📌 Próximas Locaciones (NEW)", value=True, key="tog_future_new")
+        show_inactive_base = st.toggle("🏠 Mostrar En Base / Inactivos", value=False, key="tog_show_inactive")
+
+        all_emp_opts = sorted({str(e.get("empresa") or "").strip() for e in equipment_all if e.get("empresa")})
+        all_yac_opts = sorted({str(e.get("yacimiento") or "").strip() for e in equipment_all if e.get("yacimiento")})
+
+        flt_empresas = st.multiselect(
+            "Filtrar por Empresa:",
+            options=all_emp_opts,
+            default=[],
+            placeholder="Todas las empresas",
+            key="flt_fleet_empresas",
+        )
+        flt_familias = st.multiselect(
+            "Filtrar por Familia de Equipo:",
+            options=FAMILY_NAMES,
+            default=[],
+            placeholder="Todas las familias",
+            key="flt_fleet_familias",
+        )
+        flt_yacimientos = st.multiselect(
+            "Filtrar por Yacimiento (Equipos):",
+            options=all_yac_opts,
+            default=[],
+            placeholder="Todos los yacimientos",
+            key="flt_fleet_yacs",
+        )
+
+        if st.button("🔄 Sincronizar H&P", use_container_width=True, key="btn_sb_sync_hp"):
+            with st.spinner("Sincronizando KML de Helmerich & Payne..."):
+                res_hp = sync_hp_kml_to_store(gdf=gdf_completo, col_nombre=COL_NOMBRE, col_operadora=COL_OPERADORA)
+                st.session_state["_hp_sync_nonce"] = st.session_state.get("_hp_sync_nonce", 0) + 1
+            if res_hp.get("ok"):
+                st.success(f"H&P actualizado: {res_hp.get('rigs_current', 0)} actuales, {res_hp.get('rigs_future', 0)} NEW.")
+                st.rerun()
+            else:
+                st.warning(f"No se pudo sincronizar H&P: {res_hp.get('error', '')}")
+        _hp_meta_disp = load_sync_meta("hp_kml") or _hp_startup_meta
+        if _hp_meta_disp and _hp_meta_disp.get("last_sync"):
+            st.caption(f"🤖 Sync H&P: `{str(_hp_meta_disp.get('last_sync'))[:16].replace('T', ' ')}` UTC")
+
     # --- BOTÓN ACTIVAR / DESACTIVAR MODO PINTAR ---
     if "modo_pintar_activo" not in st.session_state:
         st.session_state.modo_pintar_activo = False
@@ -1694,16 +1759,23 @@ folium.GeoJson(
     ),
 ).add_to(mapa)
 
-for pf in puntos_fijos:
-    folium.Marker(
-        location=[pf["lat"], pf["lon"]],
-        popup=folium.Popup(
-            f"<b>🏢 {pf['nombre']}</b><br>📌 {pf.get('categoria', '')}<br>📍 {pf.get('coords_raw', '')}",
-            max_width=250,
-        ),
-        tooltip=f"🏢 {pf['nombre']} ({pf.get('categoria', '')})",
-        icon=folium.Icon(color="green", icon="flag", prefix="glyphicon"),
-    ).add_to(mapa)
+add_fleet_and_bases_layers_to_map(
+    mapa=mapa,
+    sullair_bases=puntos_fijos,
+    equipment_list=equipment_all,
+    gdf_completo=gdf_completo,
+    col_nombre=COL_NOMBRE,
+    col_operadora=COL_OPERADORA,
+    show_sullair_bases=show_sullair_bases,
+    show_future_new=show_future_new,
+    show_inactive_or_base=show_inactive_base,
+    filter_companies=flt_empresas or None,
+    filter_families=flt_familias or None,
+    filter_yacimientos=flt_yacimientos or None,
+    fixed_facilities=fixed_facilities_all,
+    show_fixed_facilities=show_fixed_facilities,
+    layer_control_collapsed=True,
+)
 
 if st.session_state.punto_buscado:
     folium.Marker(
@@ -1747,14 +1819,58 @@ st.markdown(
             {_logo_img_tag}
             <div class="pm-title-wrap">
                 <div class="pm-brand-name">PetroMaps</div>
-                <div class="pm-subtitle">Visor de Áreas Hidrocarburíferas</div>
+                <div class="pm-subtitle">Visor de Áreas Hidrocarburíferas y Flotas</div>
             </div>
         </div>
-        <span class="pm-pill-chip">🎨 {len(st.session_state.areas_pintadas)} en listado</span>
+        <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
+            <span class="pm-pill-chip">🚜 {len(equipment_all)} equipos</span>
+            <span class="pm-pill-chip">🎨 {len(st.session_state.areas_pintadas)} áreas</span>
+        </div>
     </div>
     """,
     unsafe_allow_html=True,
 )
+
+_nav_options = [
+    "🗺️ Mapa Operativo",
+    "🤝 Aportar al Mapa",
+    f"⚠️ Alertas ({len(alerts_live)})",
+]
+if st.session_state.usuario == "admin":
+    _nav_options.append("⚙️ Administración de Flotas")
+
+_active_view = st.radio(
+    "Vista PetroMaps:",
+    options=_nav_options,
+    horizontal=True,
+    label_visibility="collapsed",
+    key="pm_main_view_radio",
+)
+
+if _active_view == "🤝 Aportar al Mapa":
+    render_collaborative_tab(
+        current_user_name=st.session_state.get("nombre_usuario") or "Usuario SullApps",
+        gdf_completo=gdf_completo,
+        extraer_coordenadas_fn=extraer_coordenadas,
+        col_nombre=COL_NOMBRE,
+        col_operadora=COL_OPERADORA,
+    )
+    st.stop()
+elif _active_view.startswith("⚠️ Alertas"):
+    render_alerts_tab(current_user_name=st.session_state.get("nombre_usuario") or "Usuario SullApps")
+    st.stop()
+elif _active_view == "⚙️ Administración de Flotas" and st.session_state.usuario == "admin":
+    render_admin_fleet_tab(
+        current_user_name=st.session_state.get("nombre_usuario") or "Admin",
+        sullair_bases=puntos_fijos,
+        gdf_completo=gdf_completo,
+        extraer_coordenadas_fn=extraer_coordenadas,
+        col_nombre=COL_NOMBRE,
+        col_operadora=COL_OPERADORA,
+    )
+    st.stop()
+
+render_icon_legend_strip()
 
 if st.session_state.ultimas_coordenadas:
     lat_act, lon_act = st.session_state.ultimas_coordenadas
@@ -2047,26 +2163,36 @@ pdf_reporte_bytes = generar_reporte_mapa_pdf(
     filas_detalle=filas_export,
 )
 
-c_dl1, c_dl2, c_dl3 = st.columns(3)
+# Generar mapa HTML autocontenido con LayerControl abierto para descarga offline
+_html_export_bytes = mapa.get_root().render().encode("utf-8")
+
+c_dl1, c_dl2, c_dl3, c_dl4 = st.columns(4)
 with c_dl1:
     st.download_button(
-        "🖼️ Descargar Mapa como Imagen (PNG)",
-        data=png_mapa_bytes,
-        file_name="petromaps_areas_sullair.png",
-        mime="image/png",
+        "🌐 Descargar Mapa Interactivo (HTML)",
+        data=_html_export_bytes,
+        file_name="petromaps_interactivo_sullair.html",
+        mime="text/html",
         use_container_width=True,
         type="primary",
     )
 with c_dl2:
     st.download_button(
-        "📄 Descargar PDF (Mapa + Coordenadas)",
+        "🖼️ Imagen (PNG)",
+        data=png_mapa_bytes,
+        file_name="petromaps_areas_sullair.png",
+        mime="image/png",
+        use_container_width=True,
+    )
+with c_dl3:
+    st.download_button(
+        "📄 Reporte (PDF)",
         data=pdf_reporte_bytes,
         file_name="reporte_petromaps_sullair.pdf",
         mime="application/pdf",
         use_container_width=True,
-        type="primary",
     )
-with c_dl3:
+with c_dl4:
     df_export = pd.DataFrame(
         [
             {
@@ -2082,7 +2208,7 @@ with c_dl3:
     )
     csv_data = df_export.to_csv(index=False).encode("utf-8")
     st.download_button(
-        "📥 Descargar Cuadro (CSV)",
+        "📥 Cuadro (CSV)",
         data=csv_data,
         file_name="detalle_areas_seleccionadas.csv",
         mime="text/csv",

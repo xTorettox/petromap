@@ -1,0 +1,470 @@
+"""
+PetroMaps — Iconografía SVG de Equipos, Cálculo de Distancias Haversine,
+Tooltips Enriquecidos con Rutas Google Maps y Alertas de Permanencia.
+"""
+
+from __future__ import annotations
+
+import html
+import math
+from datetime import datetime, timezone
+from typing import Any, Dict, List, Optional, Tuple
+
+import folium
+from shapely.geometry import Point
+
+# ==============================================================================
+# ICONOGRAFÍA DE EQUIPOS (Colores y siluetas según lámina oficial PetroMaps)
+# ==============================================================================
+EQUIPMENT_FAMILIES: Dict[str, Dict[str, Any]] = {
+    "Perforador (RIG)": {
+        "color": "#1E3A8A",
+        "short": "RIG",
+        "alert_days": 90,
+        "svg_path": (
+            '<path d="M12 4 L15 20 M12 4 L9 20 M8 20 L16 20 M10.2 14 L13.8 14 '
+            'M10.8 10 L13.2 10 M9.6 17 L14.4 17 M12 4 L12 20" '
+            'stroke="white" stroke-width="1.5" fill="none" stroke-linecap="round" stroke-linejoin="round"/>'
+        ),
+    },
+    "Set de Fractura": {
+        "color": "#DC2626",
+        "short": "FRAC",
+        "alert_days": 25,
+        "svg_path": (
+            '<rect x="5" y="12" width="9" height="5" rx="1" fill="none" stroke="white" stroke-width="1.4"/>'
+            '<path d="M14 13.5 L18 13.5 L19.5 15.5 L19.5 17 L14 17 Z" fill="none" stroke="white" stroke-width="1.4"/>'
+            '<rect x="14.5" y="5.5" width="3.5" height="6.5" rx="0.8" fill="none" stroke="white" stroke-width="1.3"/>'
+            '<circle cx="8" cy="18.5" r="1.4" fill="white"/><circle cx="17" cy="18.5" r="1.4" fill="white"/>'
+        ),
+    },
+    "Equipo de Pulling": {
+        "color": "#D97706",
+        "short": "PULL",
+        "alert_days": 20,
+        "svg_path": (
+            '<path d="M7 17 L10 5 L12.5 17 M6 17 L19 17 L19 14 L15.5 14 L14.5 17" '
+            'stroke="white" stroke-width="1.4" fill="none" stroke-linecap="round" stroke-linejoin="round"/>'
+            '<circle cx="8.5" cy="18.5" r="1.4" fill="white"/><circle cx="16.5" cy="18.5" r="1.4" fill="white"/>'
+        ),
+    },
+    "Coiled Tubing": {
+        "color": "#0D9488",
+        "short": "CT",
+        "alert_days": 20,
+        "svg_path": (
+            '<circle cx="10.5" cy="11.5" r="3.6" fill="none" stroke="white" stroke-width="1.5"/>'
+            '<circle cx="10.5" cy="11.5" r="1.2" fill="white"/>'
+            '<path d="M5.5 16.5 L19 16.5 L19 13.5 L16 13.5 L15 16.5 M13.8 9.5 C16.5 8 17.5 10 17.5 12" '
+            'stroke="white" stroke-width="1.4" fill="none" stroke-linecap="round"/>'
+            '<circle cx="8" cy="18.3" r="1.3" fill="white"/><circle cx="16.5" cy="18.3" r="1.3" fill="white"/>'
+        ),
+    },
+    "Wireline": {
+        "color": "#7C3AED",
+        "short": "WL",
+        "alert_days": 15,
+        "svg_path": (
+            '<path d="M6 16.5 L18.5 16.5 L18.5 13.5 L15.5 13.5 L14.5 16.5 M8 14 L14.5 6.5 L16.5 8.5 L11.5 14" '
+            'stroke="white" stroke-width="1.4" fill="none" stroke-linecap="round" stroke-linejoin="round"/>'
+            '<circle cx="11.5" cy="13.5" r="1.8" fill="none" stroke="white" stroke-width="1.3"/>'
+            '<circle cx="8" cy="18.3" r="1.3" fill="white"/><circle cx="16.5" cy="18.3" r="1.3" fill="white"/>'
+        ),
+    },
+    "Workover": {
+        "color": "#2563EB",
+        "short": "WO",
+        "alert_days": 45,
+        "svg_path": (
+            '<path d="M8.5 17 L9.5 4.5 L11.5 4.5 L12.5 17 M6 17 L19 17 L19 13.5 L15.5 13.5 L14.5 17" '
+            'stroke="white" stroke-width="1.4" fill="none" stroke-linecap="round" stroke-linejoin="round"/>'
+            '<path d="M9.2 9.5 L11.8 9.5 M8.9 13 L12.1 13" stroke="white" stroke-width="1.2"/>'
+            '<circle cx="8.5" cy="18.4" r="1.3" fill="white"/><circle cx="16.8" cy="18.4" r="1.3" fill="white"/>'
+        ),
+    },
+    "Equipo Sullair": {
+        "color": "#059669",
+        "short": "SUL",
+        "alert_days": 120,
+        "svg_path": (
+            '<rect x="5.5" y="9" width="11" height="7" rx="1.2" fill="none" stroke="white" stroke-width="1.5"/>'
+            '<path d="M8 11.5 L10.5 11.5 M8 13.5 L10.5 13.5 M16.5 15 L19.5 15" stroke="white" stroke-width="1.4" stroke-linecap="round"/>'
+            '<circle cx="9" cy="17.8" r="1.4" fill="white"/><circle cx="13.5" cy="17.8" r="1.4" fill="white"/>'
+        ),
+    },
+    "Base / Logística": {
+        "color": "#065F46",
+        "short": "BASE",
+        "alert_days": 0,
+        "svg_path": (
+            '<path d="M5 12 L10 8.5 L15 12 V18 H5 Z M15 18 H19.5 V12.5 H15" '
+            'stroke="white" stroke-width="1.4" fill="none" stroke-linejoin="round"/>'
+            '<rect x="8.3" y="13.5" width="3.4" height="4.5" fill="none" stroke="white" stroke-width="1.2"/>'
+            '<path d="M17.2 12.5 V7.5 M15.8 9.5 L18.6 9.5" stroke="#F59E0B" stroke-width="1.3" stroke-linecap="round"/>'
+        ),
+    },
+    "Planta / Instalación Fija": {
+        "color": "#334155",
+        "short": "PLANTA",
+        "alert_days": 0,
+        "svg_path": (
+            '<path d="M4.5 18 V11 L9 13.5 V11 L13.5 13.5 V8 H17.5 V18 Z" '
+            'stroke="white" stroke-width="1.4" fill="none" stroke-linejoin="round"/>'
+            '<path d="M15.5 8 V5.5 M18.5 18 V12.5 C18.5 11.7 19.8 11.7 19.8 12.5 V18" '
+            'stroke="#38BDF8" stroke-width="1.3" fill="none" stroke-linecap="round"/>'
+            '<line x1="7" y1="15.5" x2="11" y2="15.5" stroke="white" stroke-width="1.2"/>'
+        ),
+    },
+}
+
+FAMILY_NAMES = list(EQUIPMENT_FAMILIES.keys())
+
+FIXED_FACILITY_TYPES: List[str] = [
+    "PTC (Planta de Tratamiento de Crudo)",
+    "PTG (Planta de Tratamiento de Gas)",
+    "CPF (Central Processing Facility)",
+    "EPF (Early Production Facility)",
+    "Satélite / Batería",
+    "Planta Compresora / Bombeo",
+    "Planta de Inyección / Agua",
+    "Base Operativa (Cliente)",
+    "Otra Instalación Fija",
+]
+
+DEFAULT_NQN_COORDS = (-38.903778, -68.086028)
+DEFAULT_ANELO_COORDS = (-38.339444, -68.821639)
+
+
+def haversine_km(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
+    """Calcula distancia geodésica Haversine en kilómetros entre dos puntos WGS84."""
+    r = 6371.0
+    p1, p2 = math.radians(lat1), math.radians(lat2)
+    dp = math.radians(lat2 - lat1)
+    dl = math.radians(lon2 - lon1)
+    a = math.sin(dp / 2.0) ** 2 + math.cos(p1) * math.cos(p2) * math.sin(dl / 2.0) ** 2
+    return round(2.0 * r * math.asin(min(1.0, math.sqrt(a))), 1)
+
+
+def get_base_coords_from_list(sullair_bases: List[Dict[str, Any]]) -> Tuple[Tuple[float, float], Tuple[float, float]]:
+    """Resuelve coordenadas vivas de Base Neuquén y Base Añelo desde la lista de bases Sullair."""
+    nqn = DEFAULT_NQN_COORDS
+    anelo = DEFAULT_ANELO_COORDS
+    for b in sullair_bases or []:
+        name = str(b.get("nombre") or "").lower()
+        bid = str(b.get("id") or "").lower()
+        try:
+            lat = float(b.get("lat"))
+            lon = float(b.get("lon"))
+        except (TypeError, ValueError):
+            continue
+        if "neuqu" in name or "nqn" in bid or "neuquen" in bid:
+            nqn = (lat, lon)
+        elif "añelo" in name or "anelo" in name or "anelo" in bid:
+            anelo = (lat, lon)
+    return nqn, anelo
+
+
+def build_gmaps_directions_url(orig_lat: float, orig_lon: float, dest_lat: float, dest_lon: float) -> str:
+    """Genera link directo de Google Maps Directions (Cómo llegar) entre origen y destino."""
+    return (
+        f"https://www.google.com/maps/dir/?api=1"
+        f"&origin={orig_lat:.6f},{orig_lon:.6f}"
+        f"&destination={dest_lat:.6f},{dest_lon:.6f}"
+        f"&travelmode=driving"
+    )
+
+
+def resolve_area_operadora(lat: float, lon: float, gdf, col_nombre: str = "nombre", col_operadora: str = "operador") -> Tuple[str, str]:
+    """Busca qué yacimiento y operadora contienen las coordenadas (lat, lon) en el GeoDataFrame."""
+    if gdf is None or gdf.empty:
+        return "", ""
+    try:
+        pt = Point(float(lon), float(lat))
+        matches = gdf[gdf.geometry.contains(pt)]
+        if not matches.empty:
+            row = matches.iloc[0]
+            return str(row.get(col_nombre, "") or "").strip(), str(row.get(col_operadora, "") or "").strip()
+    except Exception:
+        pass
+    return "", ""
+
+
+def build_svg_pin_icon(
+    familia: str,
+    is_future: bool = False,
+    estado: str = "activo",
+    label_badge: str = "",
+) -> folium.DivIcon:
+    """
+    Construye un DivIcon vectorial SVG inspirado en la lámina oficial de PetroMaps.
+    - Actual: pin sólido con color e ícono de la familia.
+    - Futuro (NEW): borde dorado punteado + etiqueta NEW.
+    - En Base / Inactivo: borde gris y menor opacidad.
+    """
+    fam_meta = EQUIPMENT_FAMILIES.get(familia, EQUIPMENT_FAMILIES["Perforador (RIG)"])
+    color = fam_meta["color"]
+    svg_inner = fam_meta["svg_path"]
+
+    opacity = "0.62" if estado in ("inactivo", "en_base") and not is_future else "1.0"
+    stroke_col = "#F59E0B" if is_future else ("#94A3B8" if estado == "inactivo" else "#FFFFFF")
+    stroke_dash = 'stroke-dasharray="3 2"' if is_future else ""
+    stroke_w = "2.4" if is_future else "1.8"
+
+    badge_html = ""
+    if is_future:
+        badge_html = (
+            '<div style="position:absolute;top:-7px;right:-10px;background:#F59E0B;color:#111827;'
+            'font-size:8px;font-weight:900;padding:1px 4px;border-radius:4px;border:1px solid #FFF;'
+            'box-shadow:0 1px 3px rgba(0,0,0,0.35);letter-spacing:0.03em;">NEW</div>'
+        )
+    elif label_badge:
+        safe_lbl = html.escape(label_badge[:12])
+        badge_html = (
+            f'<div style="position:absolute;bottom:-13px;left:50%;transform:translateX(-50%);'
+            f'background:rgba(15,23,42,0.86);color:#F8FAFC;font-size:9px;font-weight:700;'
+            f'padding:1px 5px;border-radius:4px;white-space:nowrap;border:1px solid rgba(255,255,255,0.25);">'
+            f'{safe_lbl}</div>'
+        )
+
+    pin_html = f"""
+    <div style="position:relative;width:34px;height:42px;opacity:{opacity};filter:drop-shadow(0 3px 5px rgba(0,0,0,0.38));">
+        <svg viewBox="0 0 34 42" width="34" height="42" xmlns="http://www.w3.org/2000/svg">
+            <path d="M17 1 C8.2 1 1.5 7.7 1.5 16.2 C1.5 27.3 17 40.5 17 40.5 C17 40.5 32.5 27.3 32.5 16.2 C32.5 7.7 25.8 1 17 1 Z"
+                  fill="{color}" stroke="{stroke_col}" stroke-width="{stroke_w}" {stroke_dash}/>
+            <g transform="translate(5, 4.5)">{svg_inner}</g>
+        </svg>
+        {badge_html}
+    </div>
+    """
+    return folium.DivIcon(
+        html=pin_html,
+        icon_size=(34, 42),
+        icon_anchor=(17, 41),
+        popup_anchor=(0, -38),
+    )
+
+
+def _format_estado_badge(estado: str, is_future: bool = False) -> str:
+    if is_future:
+        return '<span style="background:#FEF3C7;color:#92400E;border:1px solid #F59E0B;padding:1px 6px;border-radius:999px;font-size:10px;font-weight:800;">PRÓXIMA LOCACIÓN (NEW)</span>'
+    est = (estado or "activo").lower()
+    if est == "en_base":
+        return '<span style="background:#E0F2FE;color:#075985;border:1px solid #38BDF8;padding:1px 6px;border-radius:999px;font-size:10px;font-weight:800;">EN BASE</span>'
+    if est == "inactivo":
+        return '<span style="background:#F1F5F9;color:#475569;border:1px solid #CBD5E1;padding:1px 6px;border-radius:999px;font-size:10px;font-weight:800;">INACTIVO</span>'
+    return '<span style="background:#DCFCE7;color:#166534;border:1px solid #4ADE80;padding:1px 6px;border-radius:999px;font-size:10px;font-weight:800;">OPERATIVO ACTUAL</span>'
+
+
+def build_pin_tooltip_html(
+    title: str,
+    empresa: str,
+    familia: str,
+    lat: float,
+    lon: float,
+    sullair_bases: List[Dict[str, Any]],
+    estado: str = "activo",
+    is_future: bool = False,
+    yacimiento: str = "",
+    operadora: str = "",
+    extras: Optional[List[Dict[str, Any]]] = None,
+    detalles: str = "",
+    autor: str = "",
+    updated_at: str = "",
+) -> str:
+    """Tooltip compacto (hover) que incluye yacimiento, operadora, distancias NQN/Añelo y detalles clave."""
+    nqn, anelo = get_base_coords_from_list(sullair_bases)
+    d_nqn = haversine_km(lat, lon, nqn[0], nqn[1])
+    d_ane = haversine_km(lat, lon, anelo[0], anelo[1])
+
+    fam_color = EQUIPMENT_FAMILIES.get(familia, EQUIPMENT_FAMILIES["Perforador (RIG)"])["color"]
+    badge = _format_estado_badge(estado, is_future)
+
+    lines = [
+        f'<div style="font-family:system-ui,-apple-system,sans-serif;font-size:12px;line-height:1.38;min-width:220px;max-width:295px;color:#0F172A;">',
+        f'  <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;border-bottom:2px solid {fam_color};padding-bottom:4px;margin-bottom:5px;">',
+        f'    <strong style="font-size:13px;color:{fam_color};">{html.escape(title)}</strong>',
+        f'    {badge}',
+        f'  </div>',
+        f'  <div><b>Empresa:</b> {html.escape(empresa or "—")} · <span style="color:#475569;">{html.escape(familia)}</span></div>',
+    ]
+    if yacimiento or operadora:
+        lines.append(
+            f'  <div><b>Yacimiento:</b> {html.escape(yacimiento or "Sin datos")} | <b>Operadora:</b> {html.escape(operadora or "Sin datos")}</div>'
+        )
+    if extras:
+        ex_str = ", ".join(
+            f"{e.get('tipo', 'Equipo')}: {e.get('empresa', '')} {e.get('detalle', '')}".strip()
+            for e in extras[:3]
+            if isinstance(e, dict)
+        )
+        if ex_str:
+            lines.append(f'  <div style="margin-top:2px;color:#334155;"><b>Adicionales:</b> {html.escape(ex_str)}</div>')
+    if detalles:
+        lines.append(f'  <div style="margin-top:2px;color:#475569;"><b>Detalle:</b> {html.escape(detalles[:110])}</div>')
+    lines.append(f'  <div style="margin-top:4px;font-family:monospace;font-size:11px;color:#334155;">📍 {lat:.5f}, {lon:.5f}</div>')
+    lines.append(
+        f'  <div style="margin-top:4px;padding-top:4px;border-top:1px dashed #CBD5E1;font-size:11.5px;">'
+        f'    <b>Dist. Base Neuquén:</b> {d_nqn} km &nbsp;|&nbsp; <b>Base Añelo:</b> {d_ane} km'
+        f'  </div>'
+    )
+    if autor:
+        upd_short = str(updated_at or "")[:10]
+        lines.append(
+            f'  <div style="margin-top:3px;font-size:10.5px;color:#64748B;">✍️ Aporte: <b>{html.escape(autor)}</b>'
+            + (f' ({html.escape(upd_short)})' if upd_short else '')
+            + '</div>'
+        )
+    lines.append('  <div style="margin-top:3px;font-size:10px;color:#059669;font-weight:700;">Clic en el pin para abrir/copiar "Cómo llegar"</div>')
+    lines.append("</div>")
+    return "\n".join(lines)
+
+
+def build_pin_popup_html(
+    title: str,
+    empresa: str,
+    familia: str,
+    lat: float,
+    lon: float,
+    sullair_bases: List[Dict[str, Any]],
+    estado: str = "activo",
+    is_future: bool = False,
+    yacimiento: str = "",
+    operadora: str = "",
+    extras: Optional[List[Dict[str, Any]]] = None,
+    detalles: str = "",
+    autor: str = "",
+    updated_at: str = "",
+) -> str:
+    """Popup completo (clic) con distancias Haversine, enlaces 'Cómo llegar' y botón de copiar link."""
+    nqn, anelo = get_base_coords_from_list(sullair_bases)
+    d_nqn = haversine_km(lat, lon, nqn[0], nqn[1])
+    d_ane = haversine_km(lat, lon, anelo[0], anelo[1])
+
+    url_nqn = build_gmaps_directions_url(nqn[0], nqn[1], lat, lon)
+    url_ane = build_gmaps_directions_url(anelo[0], anelo[1], lat, lon)
+
+    fam_color = EQUIPMENT_FAMILIES.get(familia, EQUIPMENT_FAMILIES["Perforador (RIG)"])["color"]
+    badge = _format_estado_badge(estado, is_future)
+
+    extras_html = ""
+    if extras:
+        items_li = []
+        for ex in extras:
+            if not isinstance(ex, dict):
+                continue
+            t = html.escape(str(ex.get("tipo") or "Adicional"))
+            emp = html.escape(str(ex.get("empresa") or ""))
+            det = html.escape(str(ex.get("detalle") or ""))
+            parts = [p for p in [emp, det] if p]
+            items_li.append(f"<li><b>{t}:</b> {' — '.join(parts) if parts else 'Presente'}</li>")
+        if items_li:
+            extras_html = (
+                '<div style="margin-top:6px;background:#F8FAFC;border:1px solid #E2E8F0;border-radius:6px;padding:5px 8px;">'
+                '<div style="font-size:11px;font-weight:800;color:#334155;margin-bottom:2px;">Equipos / Servicios Adicionales:</div>'
+                f'<ul style="margin:0;padding-left:15px;font-size:11.5px;color:#1E293B;">{"".join(items_li)}</ul>'
+                "</div>"
+            )
+
+    detalles_html = ""
+    if detalles:
+        detalles_html = (
+            f'<div style="margin-top:5px;font-size:11.5px;color:#334155;">'
+            f'<b>Notas operativas:</b> {html.escape(detalles)}</div>'
+        )
+
+    autor_html = ""
+    if autor:
+        upd_short = str(updated_at or "")[:16].replace("T", " ")
+        autor_html = (
+            f'<div style="margin-top:6px;font-size:11px;color:#64748B;">'
+            f'✍️ <b>Aportado por:</b> {html.escape(autor)}'
+            + (f' · {html.escape(upd_short)}' if upd_short else '')
+            + "</div>"
+        )
+
+    safe_url_nqn_js = html.escape(url_nqn, quote=True)
+    safe_url_ane_js = html.escape(url_ane, quote=True)
+
+    return f"""
+    <div style="font-family:system-ui,-apple-system,sans-serif;font-size:12px;line-height:1.4;min-width:265px;max-width:330px;color:#0F172A;">
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;border-bottom:2.5px solid {fam_color};padding-bottom:5px;margin-bottom:6px;">
+            <strong style="font-size:13.5px;color:{fam_color};">{html.escape(title)}</strong>
+            {badge}
+        </div>
+        <div><b>Empresa:</b> {html.escape(empresa or "—")}</div>
+        <div><b>Tipo:</b> {html.escape(familia)}</div>
+        <div><b>Yacimiento:</b> {html.escape(yacimiento or "Fuera de área / Sin datos")}</div>
+        <div><b>Operadora:</b> {html.escape(operadora or "Sin datos")}</div>
+        <div style="margin-top:3px;font-family:monospace;font-size:11px;color:#334155;">📍 {lat:.6f}, {lon:.6f}</div>
+        {extras_html}
+        {detalles_html}
+        <div style="margin-top:7px;padding:6px 8px;background:#F0FDF4;border:1px solid #BBF7D0;border-radius:8px;">
+            <div style="font-size:11px;font-weight:800;color:#065F46;margin-bottom:4px;">📏 Distancias y Rutas Google Maps</div>
+            <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;margin-bottom:4px;">
+                <span><b>Base Neuquén:</b> {d_nqn} km</span>
+                <span style="display:inline-flex;gap:4px;">
+                    <a href="{safe_url_nqn_js}" target="_blank" rel="noopener" style="background:#006837;color:#FFF;text-decoration:none;padding:2px 7px;border-radius:5px;font-size:10.5px;font-weight:700;">Ir ↗</a>
+                    <button type="button" onclick="navigator.clipboard&&navigator.clipboard.writeText('{safe_url_nqn_js}');this.innerText='✓';" style="background:#FFF;color:#006837;border:1px solid #006837;padding:2px 6px;border-radius:5px;font-size:10.5px;font-weight:700;cursor:pointer;" title="Copiar link Cómo llegar desde Neuquén">Copiar</button>
+                </span>
+            </div>
+            <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;">
+                <span><b>Base Añelo:</b> {d_ane} km</span>
+                <span style="display:inline-flex;gap:4px;">
+                    <a href="{safe_url_ane_js}" target="_blank" rel="noopener" style="background:#006837;color:#FFF;text-decoration:none;padding:2px 7px;border-radius:5px;font-size:10.5px;font-weight:700;">Ir ↗</a>
+                    <button type="button" onclick="navigator.clipboard&&navigator.clipboard.writeText('{safe_url_ane_js}');this.innerText='✓';" style="background:#FFF;color:#006837;border:1px solid #006837;padding:2px 6px;border-radius:5px;font-size:10.5px;font-weight:700;cursor:pointer;" title="Copiar link Cómo llegar desde Añelo">Copiar</button>
+                </span>
+            </div>
+        </div>
+        {autor_html}
+    </div>
+    """
+
+
+def compute_staleness_alerts(
+    equipment_list: List[Dict[str, Any]],
+    custom_thresholds: Optional[Dict[str, int]] = None,
+) -> List[Dict[str, Any]]:
+    """
+    Detecta equipos activos que llevan más días de lo esperado en la misma locación.
+    """
+    now = datetime.now(timezone.utc)
+    alerts: List[Dict[str, Any]] = []
+    thresholds = {k: int(v.get("alert_days", 60)) for k, v in EQUIPMENT_FAMILIES.items()}
+    if custom_thresholds:
+        thresholds.update(custom_thresholds)
+
+    for eq in equipment_list or []:
+        estado = str(eq.get("estado") or "activo").lower()
+        if estado != "activo":
+            continue
+        fam = str(eq.get("familia") or "Perforador (RIG)")
+        limit_days = int(thresholds.get(fam, 60))
+        if limit_days <= 0:
+            continue
+        ts_raw = str(eq.get("location_updated_at") or eq.get("updated_at") or "").strip()
+        if not ts_raw:
+            continue
+        try:
+            dt = datetime.fromisoformat(ts_raw.replace("Z", "+00:00"))
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+        except ValueError:
+            continue
+        days_here = (now - dt).days
+        if days_here >= limit_days:
+            alerts.append(
+                {
+                    "id": eq.get("id"),
+                    "equipo": eq.get("nombre", ""),
+                    "empresa": eq.get("empresa", ""),
+                    "familia": fam,
+                    "yacimiento": eq.get("yacimiento", "") or "—",
+                    "dias_en_locacion": days_here,
+                    "umbral_dias": limit_days,
+                    "exceso_dias": days_here - limit_days,
+                    "ultima_actualizacion": ts_raw[:10],
+                    "autor": eq.get("autor", "") or "Sistema",
+                }
+            )
+    alerts.sort(key=lambda x: x["exceso_dias"], reverse=True)
+    return alerts

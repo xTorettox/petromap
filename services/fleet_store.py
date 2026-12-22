@@ -1,0 +1,538 @@
+"""
+PetroMaps — Almacenamiento Persistente de Flotas, Empresas, Bases Sullair y Sync Meta.
+Patrón híbrido: Supabase REST (si SUPABASE_URL y SUPABASE_KEY están en st.secrets)
+con respaldo automático en archivos JSON locales dentro de `data/`.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import uuid
+from datetime import datetime, timezone
+from typing import Any, Dict, List, Optional, Tuple
+
+import requests
+import streamlit as st
+
+from .geo_helpers import haversine_km
+
+_BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+_DATA_DIR = os.path.join(_BASE_DIR, "data")
+
+_FILE_COMPANIES = os.path.join(_DATA_DIR, "pm_companies.json")
+_FILE_EQUIPMENT = os.path.join(_DATA_DIR, "pm_equipment.json")
+_FILE_BASES = os.path.join(_DATA_DIR, "puntos_fijos.json")
+_FILE_FIXED_FACILITIES = os.path.join(_DATA_DIR, "pm_fixed_facilities.json")
+_FILE_SYNC_META = os.path.join(_DATA_DIR, "pm_sync_meta.json")
+
+SUPABASE_SQL_SCHEMA = """
+-- Ejecutar una única vez en Supabase SQL Editor para persistencia en la nube de PetroMaps
+CREATE TABLE IF NOT EXISTS pm_companies (
+    id TEXT PRIMARY KEY,
+    nombre TEXT NOT NULL UNIQUE,
+    base_nombre TEXT DEFAULT '',
+    base_lat DOUBLE PRECISION,
+    base_lon DOUBLE PRECISION,
+    salesforce_id TEXT DEFAULT '',
+    notas TEXT DEFAULT '',
+    autor TEXT DEFAULT 'Sistema',
+    updated_at TIMESTAMPTZ DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS pm_equipment (
+    id TEXT PRIMARY KEY,
+    nombre TEXT NOT NULL,
+    empresa TEXT NOT NULL,
+    familia TEXT NOT NULL DEFAULT 'Perforador (RIG)',
+    estado TEXT NOT NULL DEFAULT 'activo',
+    visible BOOLEAN DEFAULT TRUE,
+    lat DOUBLE PRECISION,
+    lon DOUBLE PRECISION,
+    yacimiento TEXT DEFAULT '',
+    operadora TEXT DEFAULT '',
+    next_lat DOUBLE PRECISION,
+    next_lon DOUBLE PRECISION,
+    next_yacimiento TEXT DEFAULT '',
+    next_operadora TEXT DEFAULT '',
+    next_label TEXT DEFAULT '',
+    extras JSONB DEFAULT '[]'::jsonb,
+    detalles TEXT DEFAULT '',
+    source TEXT DEFAULT 'manual',
+    autor TEXT DEFAULT 'Sistema',
+    location_updated_at TIMESTAMPTZ DEFAULT NOW(),
+    updated_at TIMESTAMPTZ DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS pm_sullair_bases (
+    id TEXT PRIMARY KEY,
+    nombre TEXT NOT NULL,
+    coords_raw TEXT DEFAULT '',
+    lat DOUBLE PRECISION NOT NULL,
+    lon DOUBLE PRECISION NOT NULL,
+    categoria TEXT DEFAULT 'Base Operativa',
+    color TEXT DEFAULT '#009639',
+    updated_at TIMESTAMPTZ DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS pm_fixed_facilities (
+    id TEXT PRIMARY KEY,
+    nombre TEXT NOT NULL,
+    tipo TEXT NOT NULL DEFAULT 'PTC (Planta de Tratamiento de Crudo)',
+    empresa TEXT DEFAULT '',
+    lat DOUBLE PRECISION NOT NULL,
+    lon DOUBLE PRECISION NOT NULL,
+    yacimiento TEXT DEFAULT '',
+    operadora TEXT DEFAULT '',
+    detalles TEXT DEFAULT '',
+    visible BOOLEAN DEFAULT TRUE,
+    autor TEXT DEFAULT 'Sistema',
+    updated_at TIMESTAMPTZ DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS pm_sync_meta (
+    key TEXT PRIMARY KEY,
+    payload JSONB DEFAULT '{}'::jsonb,
+    updated_at TIMESTAMPTZ DEFAULT NOW()
+);
+""".strip()
+
+DEFAULT_COMPANIES = [
+    {"id": "comp_nabors", "nombre": "Nabors", "base_nombre": "Base Nabors Neuquén", "base_lat": -38.9125, "base_lon": -68.0985, "salesforce_id": "", "notas": "Perforación"},
+    {"id": "comp_hp", "nombre": "Helmerich & Payne", "base_nombre": "Base H&P Neuquén", "base_lat": -38.9080, "base_lon": -68.1050, "salesforce_id": "", "notas": "Perforación (Sync KML)"},
+    {"id": "comp_dls", "nombre": "DLS Archer", "base_nombre": "Base DLS Neuquén", "base_lat": -38.9150, "base_lon": -68.0820, "salesforce_id": "", "notas": "Perforación / Workover"},
+    {"id": "comp_sanantonio", "nombre": "San Antonio Internacional", "base_nombre": "Base SAI Neuquén", "base_lat": -38.9200, "base_lon": -68.0750, "salesforce_id": "", "notas": "Perforación / Pulling / Workover"},
+    {"id": "comp_halliburton", "nombre": "Halliburton", "base_nombre": "Base Halliburton Añelo", "base_lat": -38.3520, "base_lon": -68.7890, "salesforce_id": "", "notas": "Fractura / Coiled Tubing / Wireline"},
+    {"id": "comp_slb", "nombre": "SLB (Schlumberger)", "base_nombre": "Base SLB Añelo", "base_lat": -38.3490, "base_lon": -68.7950, "salesforce_id": "", "notas": "Fractura / Wireline / Coiled Tubing"},
+    {"id": "comp_calfrac", "nombre": "Calfrac", "base_nombre": "Base Calfrac Añelo", "base_lat": -38.3560, "base_lon": -68.7820, "salesforce_id": "", "notas": "Set de Fractura"},
+    {"id": "comp_tenaris", "nombre": "Tenaris", "base_nombre": "Base Tenaris Añelo", "base_lat": -38.3580, "base_lon": -68.7990, "salesforce_id": "", "notas": "Set de Fractura / Coiled Tubing"},
+    {"id": "comp_weatherford", "nombre": "Weatherford", "base_nombre": "Base Weatherford Neuquén", "base_lat": -38.9100, "base_lon": -68.0910, "salesforce_id": "", "notas": "Wireline / Pulling"},
+    {"id": "comp_pecom", "nombre": "Pecom", "base_nombre": "Base Pecom Neuquén", "base_lat": -38.9180, "base_lon": -68.0940, "salesforce_id": "", "notas": "Servicios Petroleros"},
+]
+
+DEFAULT_NABORS_RIGS = ["F03", "F07", "F10", "F35", "F36", "990", "991"]
+
+
+def _now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def _slugify(text: str) -> str:
+    s = re.sub(r"[^a-z0-9]+", "_", str(text or "").strip().lower()).strip("_")
+    return s or uuid.uuid4().hex[:8]
+
+
+def _sb_config() -> Tuple[Optional[str], Optional[Dict[str, str]]]:
+    try:
+        sb_url = str(st.secrets.get("SUPABASE_URL", "")).strip().rstrip("/")
+        sb_key = str(st.secrets.get("SUPABASE_KEY", "")).strip()
+        if sb_url and sb_key:
+            return sb_url, {
+                "apikey": sb_key,
+                "Authorization": f"Bearer {sb_key}",
+                "Content-Type": "application/json",
+                "Prefer": "resolution=merge-duplicates,return=minimal",
+            }
+    except Exception:
+        pass
+    return None, None
+
+
+def _read_local_json(path: str, default: Any) -> Any:
+    if os.path.exists(path):
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                return json.load(f)
+        except Exception:
+            pass
+    return default
+
+
+def _write_local_json(path: str, data: Any) -> None:
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(data, f, ensure_ascii=False, indent=2)
+
+
+# ==============================================================================
+# EMPRESAS
+# ==============================================================================
+def load_companies() -> List[Dict[str, Any]]:
+    sb_url, headers = _sb_config()
+    if sb_url and headers:
+        try:
+            resp = requests.get(f"{sb_url}/rest/v1/pm_companies?select=*&order=nombre.asc", headers=headers, timeout=4)
+            if resp.status_code == 200:
+                rows = resp.json()
+                if isinstance(rows, list) and rows:
+                    _write_local_json(_FILE_COMPANIES, rows)
+                    return rows
+        except Exception:
+            pass
+
+    local = _read_local_json(_FILE_COMPANIES, None)
+    if isinstance(local, list) and local:
+        return local
+
+    # Seed inicial
+    now = _now_iso()
+    seeded = [dict(c, autor="Sistema", updated_at=now) for c in DEFAULT_COMPANIES]
+    _write_local_json(_FILE_COMPANIES, seeded)
+    return seeded
+
+
+def upsert_company(company: Dict[str, Any], autor: str = "Sistema") -> Dict[str, Any]:
+    nombre = str(company.get("nombre") or "").strip()
+    if not nombre:
+        raise ValueError("El nombre de la empresa es obligatorio.")
+
+    companies = load_companies()
+    existing = next((c for c in companies if str(c.get("nombre", "")).strip().lower() == nombre.lower()), None)
+    cid = str(company.get("id") or (existing["id"] if existing else f"comp_{_slugify(nombre)}"))
+
+    rec = {
+        "id": cid,
+        "nombre": nombre,
+        "base_nombre": str(company.get("base_nombre") or (existing.get("base_nombre", "") if existing else "")).strip(),
+        "base_lat": _to_float_or_none(company.get("base_lat", existing.get("base_lat") if existing else None)),
+        "base_lon": _to_float_or_none(company.get("base_lon", existing.get("base_lon") if existing else None)),
+        "salesforce_id": str(company.get("salesforce_id") or (existing.get("salesforce_id", "") if existing else "")).strip(),
+        "notas": str(company.get("notas") or (existing.get("notas", "") if existing else "")).strip(),
+        "autor": autor or "Sistema",
+        "updated_at": _now_iso(),
+    }
+
+    companies = [c for c in companies if c.get("id") != cid]
+    companies.append(rec)
+    companies.sort(key=lambda x: str(x.get("nombre", "")).lower())
+    _write_local_json(_FILE_COMPANIES, companies)
+
+    sb_url, headers = _sb_config()
+    if sb_url and headers:
+        try:
+            requests.post(f"{sb_url}/rest/v1/pm_companies?on_conflict=id", headers=headers, json=[rec], timeout=5)
+        except Exception:
+            pass
+    return rec
+
+
+def delete_company(company_id: str) -> None:
+    companies = [c for c in load_companies() if c.get("id") != company_id]
+    _write_local_json(_FILE_COMPANIES, companies)
+    sb_url, headers = _sb_config()
+    if sb_url and headers:
+        try:
+            requests.delete(f"{sb_url}/rest/v1/pm_companies?id=eq.{company_id}", headers=headers, timeout=5)
+        except Exception:
+            pass
+
+
+# ==============================================================================
+# EQUIPOS / FLOTAS (Persistencia permanente activos + en_base + inactivos)
+# ==============================================================================
+def _to_float_or_none(val: Any) -> Optional[float]:
+    if val is None or val == "":
+        return None
+    try:
+        f = float(val)
+        return None if (f != f) else f  # NaN check
+    except (TypeError, ValueError):
+        return None
+
+
+def load_equipment() -> List[Dict[str, Any]]:
+    sb_url, headers = _sb_config()
+    if sb_url and headers:
+        try:
+            resp = requests.get(f"{sb_url}/rest/v1/pm_equipment?select=*&order=empresa.asc,nombre.asc", headers=headers, timeout=5)
+            if resp.status_code == 200:
+                rows = resp.json()
+                if isinstance(rows, list) and rows:
+                    _write_local_json(_FILE_EQUIPMENT, rows)
+                    return rows
+        except Exception:
+            pass
+
+    local = _read_local_json(_FILE_EQUIPMENT, None)
+    if isinstance(local, list) and local:
+        return local
+
+    # Seed inicial con perforadores Nabors persistentes en base
+    now = _now_iso()
+    seeded: List[Dict[str, Any]] = []
+    for rig in DEFAULT_NABORS_RIGS:
+        seeded.append(
+            {
+                "id": f"eq_nabors_{_slugify(rig)}",
+                "nombre": rig,
+                "empresa": "Nabors",
+                "familia": "Perforador (RIG)",
+                "estado": "en_base",
+                "visible": True,
+                "lat": -38.9125,
+                "lon": -68.0985,
+                "yacimiento": "",
+                "operadora": "",
+                "next_lat": None,
+                "next_lon": None,
+                "next_yacimiento": "",
+                "next_operadora": "",
+                "next_label": "",
+                "extras": [],
+                "detalles": "En base operativa Nabors",
+                "source": "seed",
+                "autor": "Sistema",
+                "location_updated_at": now,
+                "updated_at": now,
+            }
+        )
+    _write_local_json(_FILE_EQUIPMENT, seeded)
+    return seeded
+
+
+def upsert_equipment(eq: Dict[str, Any], autor: str = "Sistema") -> Dict[str, Any]:
+    nombre = str(eq.get("nombre") or "").strip()
+    empresa = str(eq.get("empresa") or "").strip()
+    if not nombre or not empresa:
+        raise ValueError("Nombre de equipo y Empresa son obligatorios.")
+
+    all_eq = load_equipment()
+    eq_id = str(eq.get("id") or "").strip()
+    existing = None
+    if eq_id:
+        existing = next((x for x in all_eq if x.get("id") == eq_id), None)
+    if existing is None:
+        existing = next(
+            (
+                x
+                for x in all_eq
+                if str(x.get("nombre", "")).strip().lower() == nombre.lower()
+                and str(x.get("empresa", "")).strip().lower() == empresa.lower()
+            ),
+            None,
+        )
+    final_id = eq_id or (existing["id"] if existing else f"eq_{_slugify(empresa)}_{_slugify(nombre)}")
+
+    now = _now_iso()
+    new_lat = _to_float_or_none(eq.get("lat", existing.get("lat") if existing else None))
+    new_lon = _to_float_or_none(eq.get("lon", existing.get("lon") if existing else None))
+
+    # Conservar location_updated_at si el equipo no se movió más de 100 m (para alertas reales de permanencia)
+    loc_updated_at = eq.get("location_updated_at")
+    if not loc_updated_at:
+        if existing and existing.get("lat") is not None and existing.get("lon") is not None and new_lat is not None and new_lon is not None:
+            moved_km = haversine_km(float(existing["lat"]), float(existing["lon"]), new_lat, new_lon)
+            if moved_km < 0.1:
+                loc_updated_at = existing.get("location_updated_at") or existing.get("updated_at") or now
+            else:
+                loc_updated_at = now
+        elif existing and new_lat is None and new_lon is None:
+            loc_updated_at = existing.get("location_updated_at") or now
+        else:
+            loc_updated_at = now
+
+    extras_val = eq.get("extras")
+    if extras_val is None:
+        extras_val = existing.get("extras", []) if existing else []
+    if not isinstance(extras_val, list):
+        extras_val = []
+
+    rec = {
+        "id": final_id,
+        "nombre": nombre,
+        "empresa": empresa,
+        "familia": str(eq.get("familia") or (existing.get("familia") if existing else "Perforador (RIG)")),
+        "estado": str(eq.get("estado") or (existing.get("estado") if existing else "activo")).lower(),
+        "visible": bool(eq.get("visible", existing.get("visible", True) if existing else True)),
+        "lat": new_lat,
+        "lon": new_lon,
+        "yacimiento": str(eq.get("yacimiento") if "yacimiento" in eq else (existing.get("yacimiento", "") if existing else "")).strip(),
+        "operadora": str(eq.get("operadora") if "operadora" in eq else (existing.get("operadora", "") if existing else "")).strip(),
+        "next_lat": _to_float_or_none(eq.get("next_lat") if "next_lat" in eq else (existing.get("next_lat") if existing else None)),
+        "next_lon": _to_float_or_none(eq.get("next_lon") if "next_lon" in eq else (existing.get("next_lon") if existing else None)),
+        "next_yacimiento": str(eq.get("next_yacimiento") if "next_yacimiento" in eq else (existing.get("next_yacimiento", "") if existing else "")).strip(),
+        "next_operadora": str(eq.get("next_operadora") if "next_operadora" in eq else (existing.get("next_operadora", "") if existing else "")).strip(),
+        "next_label": str(eq.get("next_label") if "next_label" in eq else (existing.get("next_label", "") if existing else "")).strip(),
+        "extras": extras_val,
+        "detalles": str(eq.get("detalles") if "detalles" in eq else (existing.get("detalles", "") if existing else "")).strip(),
+        "source": str(eq.get("source") or (existing.get("source") if existing else "manual")),
+        "autor": str(autor or eq.get("autor") or (existing.get("autor") if existing else "Sistema")),
+        "location_updated_at": loc_updated_at,
+        "updated_at": now,
+    }
+
+    all_eq = [x for x in all_eq if x.get("id") != final_id]
+    all_eq.append(rec)
+    all_eq.sort(key=lambda x: (str(x.get("empresa", "")).lower(), str(x.get("nombre", "")).lower()))
+    _write_local_json(_FILE_EQUIPMENT, all_eq)
+
+    sb_url, headers = _sb_config()
+    if sb_url and headers:
+        try:
+            requests.post(f"{sb_url}/rest/v1/pm_equipment?on_conflict=id", headers=headers, json=[rec], timeout=5)
+        except Exception:
+            pass
+    return rec
+
+
+def bulk_upsert_equipment(records: List[Dict[str, Any]], autor: str = "Sistema") -> int:
+    """Actualiza/inserta varios equipos eficientemente preservando location_updated_at si no cambiaron de lugar."""
+    if not records:
+        return 0
+    count = 0
+    for r in records:
+        upsert_equipment(r, autor=r.get("autor") or autor)
+        count += 1
+    return count
+
+
+def delete_equipment(eq_id: str) -> None:
+    all_eq = [x for x in load_equipment() if x.get("id") != eq_id]
+    _write_local_json(_FILE_EQUIPMENT, all_eq)
+    sb_url, headers = _sb_config()
+    if sb_url and headers:
+        try:
+            requests.delete(f"{sb_url}/rest/v1/pm_equipment?id=eq.{eq_id}", headers=headers, timeout=5)
+        except Exception:
+            pass
+
+
+# ==============================================================================
+# BASES SULLAIR
+# ==============================================================================
+def save_sullair_bases(bases: List[Dict[str, Any]]) -> None:
+    _write_local_json(_FILE_BASES, bases)
+    sb_url, headers = _sb_config()
+    if sb_url and headers:
+        try:
+            now = _now_iso()
+            payload = [
+                {
+                    "id": str(b.get("id") or _slugify(b.get("nombre", "base"))),
+                    "nombre": str(b.get("nombre", "")),
+                    "coords_raw": str(b.get("coords_raw", "")),
+                    "lat": float(b.get("lat")),
+                    "lon": float(b.get("lon")),
+                    "categoria": str(b.get("categoria", "Base Operativa")),
+                    "color": str(b.get("color", "#009639")),
+                    "updated_at": now,
+                }
+                for b in bases
+            ]
+            requests.post(f"{sb_url}/rest/v1/pm_sullair_bases?on_conflict=id", headers=headers, json=payload, timeout=5)
+        except Exception:
+            pass
+
+
+# ==============================================================================
+# PLANTAS FIJAS / INSTALACIONES OPERATIVAS (PTC, PTG, CPF, EPF, Satélite, Bases)
+# ==============================================================================
+def load_fixed_facilities() -> List[Dict[str, Any]]:
+    sb_url, headers = _sb_config()
+    if sb_url and headers:
+        try:
+            resp = requests.get(f"{sb_url}/rest/v1/pm_fixed_facilities?select=*&order=tipo.asc,nombre.asc", headers=headers, timeout=4)
+            if resp.status_code == 200:
+                rows = resp.json()
+                if isinstance(rows, list):
+                    _write_local_json(_FILE_FIXED_FACILITIES, rows)
+                    return rows
+        except Exception:
+            pass
+    local = _read_local_json(_FILE_FIXED_FACILITIES, [])
+    return local if isinstance(local, list) else []
+
+
+def upsert_fixed_facility(fac: Dict[str, Any], autor: str = "Sistema") -> Dict[str, Any]:
+    nombre = str(fac.get("nombre") or "").strip()
+    if not nombre:
+        raise ValueError("El nombre de la planta o instalación fija es obligatorio.")
+    lat = _to_float_or_none(fac.get("lat"))
+    lon = _to_float_or_none(fac.get("lon"))
+    if lat is None or lon is None:
+        raise ValueError("Las coordenadas (lat, lon) son obligatorias para registrar una planta fija.")
+
+    all_fac = load_fixed_facilities()
+    fac_id = str(fac.get("id") or "").strip()
+    existing = next((x for x in all_fac if x.get("id") == fac_id), None) if fac_id else None
+    if existing is None:
+        existing = next((x for x in all_fac if str(x.get("nombre", "")).strip().lower() == nombre.lower()), None)
+    final_id = fac_id or (existing["id"] if existing else f"fac_{_slugify(nombre)}")
+
+    rec = {
+        "id": final_id,
+        "nombre": nombre,
+        "tipo": str(fac.get("tipo") or (existing.get("tipo") if existing else "PTC (Planta de Tratamiento de Crudo)")).strip(),
+        "empresa": str(fac.get("empresa") or (existing.get("empresa", "") if existing else "")).strip(),
+        "lat": lat,
+        "lon": lon,
+        "yacimiento": str(fac.get("yacimiento") or (existing.get("yacimiento", "") if existing else "")).strip(),
+        "operadora": str(fac.get("operadora") or (existing.get("operadora", "") if existing else "")).strip(),
+        "detalles": str(fac.get("detalles") if "detalles" in fac else (existing.get("detalles", "") if existing else "")).strip(),
+        "visible": bool(fac.get("visible", existing.get("visible", True) if existing else True)),
+        "autor": str(autor or fac.get("autor") or (existing.get("autor") if existing else "Sistema")),
+        "updated_at": _now_iso(),
+    }
+
+    all_fac = [x for x in all_fac if x.get("id") != final_id]
+    all_fac.append(rec)
+    all_fac.sort(key=lambda x: (str(x.get("tipo", "")).lower(), str(x.get("nombre", "")).lower()))
+    _write_local_json(_FILE_FIXED_FACILITIES, all_fac)
+
+    sb_url, headers = _sb_config()
+    if sb_url and headers:
+        try:
+            requests.post(f"{sb_url}/rest/v1/pm_fixed_facilities?on_conflict=id", headers=headers, json=[rec], timeout=5)
+        except Exception:
+            pass
+    return rec
+
+
+def delete_fixed_facility(fac_id: str) -> None:
+    all_fac = [x for x in load_fixed_facilities() if x.get("id") != fac_id]
+    _write_local_json(_FILE_FIXED_FACILITIES, all_fac)
+    sb_url, headers = _sb_config()
+    if sb_url and headers:
+        try:
+            requests.delete(f"{sb_url}/rest/v1/pm_fixed_facilities?id=eq.{fac_id}", headers=headers, timeout=5)
+        except Exception:
+            pass
+
+
+# ==============================================================================
+# SYNC METADATA (Estado del Bot H&P)
+# ==============================================================================
+def load_sync_meta(key: str = "hp_kml") -> Dict[str, Any]:
+    sb_url, headers = _sb_config()
+    if sb_url and headers:
+        try:
+            resp = requests.get(f"{sb_url}/rest/v1/pm_sync_meta?key=eq.{key}&select=*", headers=headers, timeout=4)
+            if resp.status_code == 200:
+                rows = resp.json()
+                if isinstance(rows, list) and rows:
+                    return rows[0].get("payload") or {}
+        except Exception:
+            pass
+    all_meta = _read_local_json(_FILE_SYNC_META, {})
+    return all_meta.get(key, {}) if isinstance(all_meta, dict) else {}
+
+
+def save_sync_meta(payload: Dict[str, Any], key: str = "hp_kml") -> None:
+    all_meta = _read_local_json(_FILE_SYNC_META, {})
+    if not isinstance(all_meta, dict):
+        all_meta = {}
+    all_meta[key] = payload
+    _write_local_json(_FILE_SYNC_META, all_meta)
+
+    sb_url, headers = _sb_config()
+    if sb_url and headers:
+        try:
+            requests.post(
+                f"{sb_url}/rest/v1/pm_sync_meta?on_conflict=key",
+                headers=headers,
+                json=[{"key": key, "payload": payload, "updated_at": _now_iso()}],
+                timeout=4,
+            )
+        except Exception:
+            pass
