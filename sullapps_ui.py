@@ -152,6 +152,8 @@ def verify_sullapps_sso(max_age_seconds: int = 86400) -> dict | None:
         sso_name = str(qp.get("sso_name", "")).strip()
         sso_ts = str(qp.get("sso_ts", "")).strip()
         sso_sig = str(qp.get("sso_sig", "")).strip()
+        sso_avatar = str(qp.get("sso_avatar", "")).strip()
+        sso_avatar_color = str(qp.get("sso_avatar_color", "")).strip()
     except Exception:
         return None
 
@@ -196,6 +198,8 @@ def verify_sullapps_sso(max_age_seconds: int = 86400) -> dict | None:
         "username": sso_user,
         "role": sso_role or "user",
         "display_name": sso_name or sso_user,
+        "avatar_url": sso_avatar,
+        "avatar_color": sso_avatar_color,
     }
     st.session_state["_sullapps_sso_payload"] = identity
     return identity

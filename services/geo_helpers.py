@@ -255,6 +255,43 @@ def _format_estado_badge(estado: str, is_future: bool = False) -> str:
     return '<span style="background:#DCFCE7;color:#166534;border:1px solid #4ADE80;padding:1px 6px;border-radius:999px;font-size:10px;font-weight:800;">OPERATIVO ACTUAL</span>'
 
 
+def _author_initials(name: str) -> str:
+    parts = [p for p in str(name or "").replace("(", " ").replace(")", " ").split() if p]
+    if len(parts) >= 2:
+        return (parts[0][0] + parts[-1][0]).upper()
+    if parts:
+        return parts[0][:2].upper()
+    return "US"
+
+
+def _author_color(name: str, custom_color: str = "") -> str:
+    if custom_color and custom_color.startswith("#") and len(custom_color) in (4, 7):
+        return custom_color
+    palette = ["#006837", "#1E3A8A", "#0D9488", "#7C3AED", "#D97706", "#2563EB", "#B45309", "#0F766E"]
+    h = sum(ord(c) for c in str(name or "user"))
+    return palette[h % len(palette)]
+
+
+def build_author_avatar_html(autor: str, avatar_url: str = "", avatar_color: str = "", size: int = 20) -> str:
+    """Genera un mini avatar circular (foto del usuario o iniciales con color consistente)."""
+    ini = html.escape(_author_initials(autor))
+    bg = html.escape(_author_color(autor, avatar_color))
+    fallback_span = (
+        f'<span style="display:{{disp}};align-items:center;justify-content:center;width:{size}px;height:{size}px;'
+        f'border-radius:50%;background:{bg};color:#FFFFFF;font-size:{max(9, size // 2 - 1)}px;font-weight:800;'
+        f'flex-shrink:0;border:1px solid rgba(0,0,0,0.12);">{ini}</span>'
+    )
+    if avatar_url and str(avatar_url).startswith(("http://", "https://", "data:image/")):
+        safe_src = html.escape(str(avatar_url), quote=True)
+        return (
+            f'<img src="{safe_src}" alt="{ini}" width="{size}" height="{size}" '
+            f'style="width:{size}px;height:{size}px;border-radius:50%;object-fit:cover;flex-shrink:0;border:1px solid rgba(0,0,0,0.15);" '
+            f'onerror="this.style.display=\'none\';if(this.nextElementSibling)this.nextElementSibling.style.display=\'inline-flex\';">'
+            + fallback_span.format(disp="none")
+        )
+    return fallback_span.format(disp="inline-flex")
+
+
 def build_pin_tooltip_html(
     title: str,
     empresa: str,
@@ -270,6 +307,8 @@ def build_pin_tooltip_html(
     detalles: str = "",
     autor: str = "",
     updated_at: str = "",
+    autor_avatar: str = "",
+    autor_color: str = "",
 ) -> str:
     """Tooltip compacto (hover) que incluye yacimiento, operadora, distancias NQN/Añelo y detalles clave."""
     nqn, anelo = get_base_coords_from_list(sullair_bases)
@@ -292,13 +331,28 @@ def build_pin_tooltip_html(
             f'  <div><b>Yacimiento:</b> {html.escape(yacimiento or "Sin datos")} | <b>Operadora:</b> {html.escape(operadora or "Sin datos")}</div>'
         )
     if extras:
-        ex_str = ", ".join(
-            f"{e.get('tipo', 'Equipo')}: {e.get('empresa', '')} {e.get('detalle', '')}".strip()
-            for e in extras[:3]
-            if isinstance(e, dict)
-        )
-        if ex_str:
-            lines.append(f'  <div style="margin-top:2px;color:#334155;"><b>Adicionales:</b> {html.escape(ex_str)}</div>')
+        ex_rows = []
+        for e in extras[:4]:
+            if not isinstance(e, dict):
+                continue
+            t_ex = html.escape(str(e.get("tipo") or "Servicio"))
+            emp_ex = html.escape(str(e.get("empresa") or ""))
+            det_ex = html.escape(str(e.get("detalle") or ""))
+            line_txt = f"<b>{t_ex}</b>"
+            if emp_ex:
+                line_txt += f" · {emp_ex}"
+            if det_ex:
+                line_txt += f" <span style='color:#64748B;'>({det_ex[:45]})</span>"
+            ex_rows.append(f"<div style='padding-left:6px;'>• {line_txt}</div>")
+        if len(extras) > 4:
+            ex_rows.append(f"<div style='padding-left:6px;color:#64748B;'>+ {len(extras) - 4} servicio(s) más...</div>")
+        if ex_rows:
+            lines.append(
+                '<div style="margin-top:4px;padding:4px 6px;background:#F8FAFC;border-left:2.5px solid #94A3B8;border-radius:4px;font-size:11px;color:#1E293B;">'
+                '<div style="font-weight:700;color:#475569;margin-bottom:2px;">Otras empresas / servicios en locación:</div>'
+                + "".join(ex_rows)
+                + "</div>"
+            )
     if detalles:
         lines.append(f'  <div style="margin-top:2px;color:#475569;"><b>Detalle:</b> {html.escape(detalles[:110])}</div>')
     lines.append(f'  <div style="margin-top:4px;font-family:monospace;font-size:11px;color:#334155;">📍 {lat:.5f}, {lon:.5f}</div>')
@@ -309,10 +363,12 @@ def build_pin_tooltip_html(
     )
     if autor:
         upd_short = str(updated_at or "")[:10]
+        av_html = build_author_avatar_html(autor, autor_avatar, autor_color, size=18)
         lines.append(
-            f'  <div style="margin-top:3px;font-size:10.5px;color:#64748B;">✍️ Aporte: <b>{html.escape(autor)}</b>'
+            f'  <div style="margin-top:4px;font-size:10.5px;color:#64748B;display:flex;align-items:center;gap:5px;">'
+            f'{av_html}<span>Aporte: <b>{html.escape(autor)}</b>'
             + (f' ({html.escape(upd_short)})' if upd_short else '')
-            + '</div>'
+            + '</span></div>'
         )
     lines.append('  <div style="margin-top:3px;font-size:10px;color:#059669;font-weight:700;">Clic en el pin para abrir/copiar "Cómo llegar"</div>')
     lines.append("</div>")
@@ -334,6 +390,8 @@ def build_pin_popup_html(
     detalles: str = "",
     autor: str = "",
     updated_at: str = "",
+    autor_avatar: str = "",
+    autor_color: str = "",
 ) -> str:
     """Popup completo (clic) con distancias Haversine, enlaces 'Cómo llegar' y botón de copiar link."""
     nqn, anelo = get_base_coords_from_list(sullair_bases)
@@ -375,11 +433,12 @@ def build_pin_popup_html(
     autor_html = ""
     if autor:
         upd_short = str(updated_at or "")[:16].replace("T", " ")
+        av_html = build_author_avatar_html(autor, autor_avatar, autor_color, size=22)
         autor_html = (
-            f'<div style="margin-top:6px;font-size:11px;color:#64748B;">'
-            f'✍️ <b>Aportado por:</b> {html.escape(autor)}'
+            f'<div style="margin-top:7px;padding-top:5px;border-top:1px solid #E2E8F0;font-size:11px;color:#64748B;display:flex;align-items:center;gap:6px;">'
+            f'{av_html}<span><b>Aportado por:</b> {html.escape(autor)}'
             + (f' · {html.escape(upd_short)}' if upd_short else '')
-            + "</div>"
+            + "</span></div>"
         )
 
     safe_url_nqn_js = html.escape(url_nqn, quote=True)

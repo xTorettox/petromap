@@ -338,6 +338,12 @@ def upsert_equipment(eq: Dict[str, Any], autor: str = "Sistema") -> Dict[str, An
     if not isinstance(extras_val, list):
         extras_val = []
 
+    sugg_val = eq.get("suggestions")
+    if sugg_val is None:
+        sugg_val = existing.get("suggestions", []) if existing else []
+    if not isinstance(sugg_val, list):
+        sugg_val = []
+
     rec = {
         "id": final_id,
         "nombre": nombre,
@@ -355,9 +361,12 @@ def upsert_equipment(eq: Dict[str, Any], autor: str = "Sistema") -> Dict[str, An
         "next_operadora": str(eq.get("next_operadora") if "next_operadora" in eq else (existing.get("next_operadora", "") if existing else "")).strip(),
         "next_label": str(eq.get("next_label") if "next_label" in eq else (existing.get("next_label", "") if existing else "")).strip(),
         "extras": extras_val,
+        "suggestions": sugg_val,
         "detalles": str(eq.get("detalles") if "detalles" in eq else (existing.get("detalles", "") if existing else "")).strip(),
         "source": str(eq.get("source") or (existing.get("source") if existing else "manual")),
         "autor": str(autor or eq.get("autor") or (existing.get("autor") if existing else "Sistema")),
+        "autor_avatar": str(eq.get("autor_avatar") if "autor_avatar" in eq else (existing.get("autor_avatar", "") if existing else "")).strip(),
+        "autor_color": str(eq.get("autor_color") if "autor_color" in eq else (existing.get("autor_color", "") if existing else "")).strip(),
         "location_updated_at": loc_updated_at,
         "updated_at": now,
     }
@@ -370,7 +379,10 @@ def upsert_equipment(eq: Dict[str, Any], autor: str = "Sistema") -> Dict[str, An
     sb_url, headers = _sb_config()
     if sb_url and headers:
         try:
-            requests.post(f"{sb_url}/rest/v1/pm_equipment?on_conflict=id", headers=headers, json=[rec], timeout=5)
+            r_sb = requests.post(f"{sb_url}/rest/v1/pm_equipment?on_conflict=id", headers=headers, json=[rec], timeout=5)
+            if r_sb.status_code >= 400:
+                rec_compat = {k: v for k, v in rec.items() if k not in ("autor_avatar", "autor_color", "suggestions")}
+                requests.post(f"{sb_url}/rest/v1/pm_equipment?on_conflict=id", headers=headers, json=[rec_compat], timeout=5)
         except Exception:
             pass
     return rec
@@ -385,6 +397,26 @@ def bulk_upsert_equipment(records: List[Dict[str, Any]], autor: str = "Sistema")
         upsert_equipment(r, autor=r.get("autor") or autor)
         count += 1
     return count
+
+
+def promote_equipment_next_to_current(eq_id: str, autor: str = "Sistema") -> Optional[Dict[str, Any]]:
+    """Confirma el DTM: pasa la próxima locación (NEW) a ubicación actual y reinicia la fecha de permanencia."""
+    all_eq = load_equipment()
+    target = next((x for x in all_eq if x.get("id") == eq_id), None)
+    if not target or target.get("next_lat") is None or target.get("next_lon") is None:
+        return None
+    target["lat"] = float(target["next_lat"])
+    target["lon"] = float(target["next_lon"])
+    target["yacimiento"] = str(target.get("next_yacimiento") or target.get("yacimiento") or "")
+    target["operadora"] = str(target.get("next_operadora") or target.get("operadora") or "")
+    target["next_lat"] = None
+    target["next_lon"] = None
+    target["next_yacimiento"] = ""
+    target["next_operadora"] = ""
+    target["next_label"] = ""
+    target["estado"] = "activo"
+    target["location_updated_at"] = _now_iso()
+    return upsert_equipment(target, autor=autor)
 
 
 def delete_equipment(eq_id: str) -> None:
@@ -470,8 +502,12 @@ def upsert_fixed_facility(fac: Dict[str, Any], autor: str = "Sistema") -> Dict[s
         "yacimiento": str(fac.get("yacimiento") or (existing.get("yacimiento", "") if existing else "")).strip(),
         "operadora": str(fac.get("operadora") or (existing.get("operadora", "") if existing else "")).strip(),
         "detalles": str(fac.get("detalles") if "detalles" in fac else (existing.get("detalles", "") if existing else "")).strip(),
+        "extras": fac.get("extras") if isinstance(fac.get("extras"), list) else (existing.get("extras", []) if existing else []),
+        "suggestions": fac.get("suggestions") if isinstance(fac.get("suggestions"), list) else (existing.get("suggestions", []) if existing else []),
         "visible": bool(fac.get("visible", existing.get("visible", True) if existing else True)),
         "autor": str(autor or fac.get("autor") or (existing.get("autor") if existing else "Sistema")),
+        "autor_avatar": str(fac.get("autor_avatar") if "autor_avatar" in fac else (existing.get("autor_avatar", "") if existing else "")).strip(),
+        "autor_color": str(fac.get("autor_color") if "autor_color" in fac else (existing.get("autor_color", "") if existing else "")).strip(),
         "updated_at": _now_iso(),
     }
 
@@ -483,7 +519,10 @@ def upsert_fixed_facility(fac: Dict[str, Any], autor: str = "Sistema") -> Dict[s
     sb_url, headers = _sb_config()
     if sb_url and headers:
         try:
-            requests.post(f"{sb_url}/rest/v1/pm_fixed_facilities?on_conflict=id", headers=headers, json=[rec], timeout=5)
+            r_sb = requests.post(f"{sb_url}/rest/v1/pm_fixed_facilities?on_conflict=id", headers=headers, json=[rec], timeout=5)
+            if r_sb.status_code >= 400:
+                rec_compat = {k: v for k, v in rec.items() if k not in ("autor_avatar", "autor_color", "extras", "suggestions")}
+                requests.post(f"{sb_url}/rest/v1/pm_fixed_facilities?on_conflict=id", headers=headers, json=[rec_compat], timeout=5)
         except Exception:
             pass
     return rec

@@ -22,6 +22,7 @@ from .fleet_store import (
     load_equipment,
     load_fixed_facilities,
     load_sync_meta,
+    promote_equipment_next_to_current,
     save_sullair_bases,
     upsert_company,
     upsert_equipment,
@@ -31,15 +32,71 @@ from .geo_helpers import (
     EQUIPMENT_FAMILIES,
     FAMILY_NAMES,
     FIXED_FACILITY_TYPES,
+    build_author_avatar_html,
+    build_gmaps_directions_url,
     build_pin_popup_html,
     build_pin_tooltip_html,
     build_svg_pin_icon,
     compute_staleness_alerts,
+    get_base_coords_from_list,
+    haversine_km,
     resolve_area_operadora,
 )
 from .hp_kml_sync import HP_KML_URL, sync_hp_kml_to_store
 from .salesforce_import import import_companies_from_salesforce_file
 from .sullair_go import SullairGoConnector
+
+
+def render_interactive_family_bar() -> Dict[str, bool]:
+    """
+    Bullets interactivos de referencia: permite activar/desactivar cada familia
+    de ítems en el mapa con un solo clic.
+    """
+    if "pm_family_toggles" not in st.session_state:
+        st.session_state["pm_family_toggles"] = {fam: True for fam in FAMILY_NAMES}
+    toggles: Dict[str, bool] = st.session_state["pm_family_toggles"]
+    for fam in FAMILY_NAMES:
+        toggles.setdefault(fam, True)
+
+    short_labels = {
+        "Perforador (RIG)": "Perforador",
+        "Set de Fractura": "Fractura",
+        "Equipo de Pulling": "Pulling",
+        "Coiled Tubing": "Coiled Tubing",
+        "Wireline": "Wireline",
+        "Workover": "Workover",
+        "Equipo Sullair": "Sullair",
+        "Base / Logística": "Bases",
+        "Planta / Instalación Fija": "Plantas Fijas",
+    }
+    dot_icons = {
+        "Perforador (RIG)": "🔵",
+        "Set de Fractura": "🔴",
+        "Equipo de Pulling": "🟠",
+        "Coiled Tubing": "🟢",
+        "Wireline": "🟣",
+        "Workover": "🔷",
+        "Equipo Sullair": "🟩",
+        "Base / Logística": "🏢",
+        "Planta / Instalación Fija": "🏭",
+    }
+
+    cols = st.columns(len(FAMILY_NAMES))
+    for idx, fam in enumerate(FAMILY_NAMES):
+        is_on = bool(toggles.get(fam, True))
+        lbl = f"{dot_icons.get(fam, '●') if is_on else '○'} {short_labels.get(fam, fam)}"
+        with cols[idx]:
+            if st.button(
+                lbl,
+                key=f"fam_bullet_{idx}",
+                type="primary" if is_on else "secondary",
+                use_container_width=True,
+                help=f"Clic para {'ocultar' if is_on else 'mostrar'} {fam} en el mapa",
+            ):
+                toggles[fam] = not is_on
+                st.session_state["pm_family_toggles"] = toggles
+                st.rerun()
+    return toggles
 
 
 def render_icon_legend_strip() -> None:
@@ -187,6 +244,8 @@ def add_fleet_and_bases_layers_to_map(
                 detalles=str(eq.get("detalles") or ""),
                 autor=str(eq.get("autor") or ""),
                 updated_at=str(eq.get("updated_at") or ""),
+                autor_avatar=str(eq.get("autor_avatar") or ""),
+                autor_color=str(eq.get("autor_color") or ""),
             )
             pop = build_pin_popup_html(
                 title=nombre,
@@ -203,6 +262,8 @@ def add_fleet_and_bases_layers_to_map(
                 detalles=str(eq.get("detalles") or ""),
                 autor=str(eq.get("autor") or ""),
                 updated_at=str(eq.get("updated_at") or ""),
+                autor_avatar=str(eq.get("autor_avatar") or ""),
+                autor_color=str(eq.get("autor_color") or ""),
             )
             folium.Marker(
                 location=[lat, lon],
@@ -309,9 +370,12 @@ def add_fleet_and_bases_layers_to_map(
                 is_future=False,
                 yacimiento=fyac,
                 operadora=fop or femp,
+                extras=fac.get("extras") or [],
                 detalles=f"{ftipo}" + (f" — {fac.get('detalles')}" if fac.get("detalles") else ""),
                 autor=str(fac.get("autor") or ""),
                 updated_at=str(fac.get("updated_at") or ""),
+                autor_avatar=str(fac.get("autor_avatar") or ""),
+                autor_color=str(fac.get("autor_color") or ""),
             )
             pop = build_pin_popup_html(
                 title=fnom,
@@ -324,9 +388,12 @@ def add_fleet_and_bases_layers_to_map(
                 is_future=False,
                 yacimiento=fyac,
                 operadora=fop or femp,
+                extras=fac.get("extras") or [],
                 detalles=f"{ftipo}" + (f" — {fac.get('detalles')}" if fac.get("detalles") else ""),
                 autor=str(fac.get("autor") or ""),
                 updated_at=str(fac.get("updated_at") or ""),
+                autor_avatar=str(fac.get("autor_avatar") or ""),
+                autor_color=str(fac.get("autor_color") or ""),
             )
             folium.Marker(
                 location=[flat, flon],
@@ -337,6 +404,225 @@ def add_fleet_and_bases_layers_to_map(
         fg_fac.add_to(mapa)
 
     folium.LayerControl(position="topright", collapsed=layer_control_collapsed).add_to(mapa)
+
+
+def find_pin_by_coords(
+    lat: float,
+    lon: float,
+    equipment_list: List[Dict[str, Any]],
+    fixed_facilities: List[Dict[str, Any]],
+    max_km: float = 0.08,
+) -> Optional[Dict[str, Any]]:
+    """Identifica qué equipo o planta fija corresponde al pin clickeado en el mapa."""
+    best: Optional[Dict[str, Any]] = None
+    best_dist = max_km
+
+    for eq in equipment_list or []:
+        if eq.get("lat") is not None and eq.get("lon") is not None:
+            d = haversine_km(lat, lon, float(eq["lat"]), float(eq["lon"]))
+            if d <= best_dist:
+                best_dist = d
+                best = {"kind": "equipment", "id": eq["id"], "is_future": False}
+        if eq.get("next_lat") is not None and eq.get("next_lon") is not None:
+            d_n = haversine_km(lat, lon, float(eq["next_lat"]), float(eq["next_lon"]))
+            if d_n <= best_dist:
+                best_dist = d_n
+                best = {"kind": "equipment", "id": eq["id"], "is_future": True}
+
+    for fac in fixed_facilities or []:
+        if fac.get("lat") is not None and fac.get("lon") is not None:
+            d_f = haversine_km(lat, lon, float(fac["lat"]), float(fac["lon"]))
+            if d_f <= best_dist:
+                best_dist = d_f
+                best = {"kind": "facility", "id": fac["id"], "is_future": False}
+
+    return best
+
+
+def render_selected_pin_panel(
+    pin_ref: Dict[str, Any],
+    current_user_name: str,
+    is_admin: bool,
+    sullair_bases: List[Dict[str, Any]],
+    gdf_completo,
+    extraer_coordenadas_fn: Callable,
+    col_nombre: str = "nombre",
+    col_operadora: str = "operador",
+) -> None:
+    """
+    Ficha completa interactiva al hacer clic sobre un pin del mapa:
+    - Muestra detalle completo, distancias, otras empresas/servicios y autor con avatar.
+    - Permite a cualquier usuario agregar servicios/empresas adicionales a la locación.
+    - Permite editar directamente (o confirmar DTM NEW->Actual) si es propio o Admin,
+      o enviar una sugerencia de cambio si pertenece a otro autor.
+    """
+    kind = pin_ref.get("kind")
+    pid = pin_ref.get("id")
+    item = None
+    if kind == "equipment":
+        item = next((x for x in load_equipment() if x.get("id") == pid), None)
+    elif kind == "facility":
+        item = next((x for x in load_fixed_facilities() if x.get("id") == pid), None)
+
+    if not item:
+        return
+
+    is_future = bool(pin_ref.get("is_future")) and kind == "equipment"
+    lat = float(item["next_lat"] if is_future and item.get("next_lat") is not None else item["lat"])
+    lon = float(item["next_lon"] if is_future and item.get("next_lon") is not None else item["lon"])
+    yac = str((item.get("next_yacimiento") if is_future else item.get("yacimiento")) or "").strip()
+    op = str((item.get("next_operadora") if is_future else item.get("operadora")) or "").strip()
+    if not yac or not op:
+        r_y, r_o = resolve_area_operadora(lat, lon, gdf_completo, col_nombre, col_operadora)
+        yac = yac or r_y
+        op = op or r_o
+
+    nqn, anelo = get_base_coords_from_list(sullair_bases)
+    d_nqn = haversine_km(lat, lon, nqn[0], nqn[1])
+    d_ane = haversine_km(lat, lon, anelo[0], anelo[1])
+    url_nqn = build_gmaps_directions_url(nqn[0], nqn[1], lat, lon)
+    url_ane = build_gmaps_directions_url(anelo[0], anelo[1], lat, lon)
+
+    autor_str = str(item.get("autor") or "Sistema")
+    is_owner = is_admin or (autor_str.strip().lower() == str(current_user_name or "").strip().lower())
+
+    with st.container(border=True):
+        h1, h2 = st.columns([4.5, 0.8])
+        with h1:
+            titulo_ficha = (
+                f"{item.get('nombre', '')} — Próxima Locación (NEW)"
+                if is_future
+                else str(item.get("nombre", "Locación"))
+            )
+            sub_tipo = item.get("familia") if kind == "equipment" else item.get("tipo", "Instalación Fija")
+            st.markdown(f"#### 📍 Ficha de Locación: **{titulo_ficha}**")
+            av_html = build_author_avatar_html(autor_str, str(item.get("autor_avatar") or ""), str(item.get("autor_color") or ""), size=22)
+            st.markdown(
+                f'<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;font-size:0.86rem;">'
+                f'<span><b>Empresa:</b> {item.get("empresa") or "—"}</span> · '
+                f'<span><b>Tipo:</b> {sub_tipo}</span> · '
+                f'<span><b>Yacimiento:</b> {yac or "—"}</span> · '
+                f'<span><b>Operadora:</b> {op or "—"}</span> · '
+                f'<span style="display:inline-flex;align-items:center;gap:5px;">{av_html} <b>Autor:</b> {autor_str}</span>'
+                f'</div>',
+                unsafe_allow_html=True,
+            )
+        with h2:
+            if st.button("✕ Cerrar", key="btn_close_pin_panel", use_container_width=True):
+                st.session_state.pop("pm_selected_pin", None)
+                st.rerun()
+
+        m1, m2, m3 = st.columns(3)
+        with m1:
+            st.caption(f"📌 Coordenadas: `{lat:.6f}, {lon:.6f}`")
+            if item.get("detalles"):
+                st.caption(f"📝 Detalles: {item.get('detalles')}")
+        with m2:
+            st.markdown(f"📏 **Base Neuquén:** {d_nqn} km · [Cómo llegar ↗]({url_nqn})")
+        with m3:
+            st.markdown(f"📏 **Base Añelo:** {d_ane} km · [Cómo llegar ↗]({url_ane})")
+
+        # Botón directo de Confirmar DTM (NEW -> Actual) si el equipo tiene próxima locación
+        if kind == "equipment" and item.get("next_lat") is not None and item.get("next_lon") is not None and is_owner:
+            if st.button("🚚 Confirmar DTM (Pasar Próxima NEW → Ubicación Actual)", type="primary", key=f"pin_dtm_{pid}"):
+                promote_equipment_next_to_current(pid, autor=current_user_name)
+                st.session_state["pm_selected_pin"] = {"kind": "equipment", "id": pid, "is_future": False}
+                st.success("✅ DTM confirmado: la locación NEW pasó a ser la ubicación actual.")
+                st.rerun()
+
+        # Otras empresas / servicios en esta misma locación
+        extras_list = item.get("extras") or []
+        if extras_list:
+            st.markdown("**🔧 Otras empresas / servicios presentes en esta locación:**")
+            for ex in extras_list:
+                if isinstance(ex, dict):
+                    by_txt = f" *(aportado por {ex['autor']})*" if ex.get("autor") else ""
+                    st.markdown(f"- **{ex.get('tipo', 'Servicio')}** · {ex.get('empresa', '—')} — {ex.get('detalle', '')}{by_txt}")
+
+        # Sugerencias pendientes
+        sugg_list = item.get("suggestions") or []
+        if sugg_list:
+            st.markdown("**💬 Sugerencias / comentarios de usuarios:**")
+            for sg in sugg_list[-5:]:
+                if isinstance(sg, dict):
+                    st.markdown(f"- *{sg.get('fecha', '')[:10]}* **{sg.get('autor', 'Usuario')}**: {sg.get('texto', '')}")
+
+        # Acciones interactivas en dos columnas
+        col_add_srv, col_edit_or_sugg = st.columns(2)
+        with col_add_srv:
+            with st.expander("➕ Sumar empresa / servicio a esta locación", expanded=False):
+                with st.form(f"form_pin_add_srv_{pid}"):
+                    srv_tipo = st.selectbox("Tipo de servicio:", options=FAMILY_NAMES + ["Provisión de insumos", "Soporte operativo", "Otro servicio"])
+                    srv_emp = st.text_input("Empresa:", placeholder="Nombre de la empresa")
+                    srv_det = st.text_input("Detalle operativo:", placeholder="Descripción breve del servicio o modalidad")
+                    if st.form_submit_button("Guardar servicio en locación", type="primary", use_container_width=True):
+                        if not srv_emp.strip() and not srv_det.strip():
+                            st.error("Completá al menos la empresa o el detalle del servicio.")
+                        else:
+                            new_ex = list(extras_list)
+                            new_ex.append(
+                                {
+                                    "tipo": srv_tipo,
+                                    "empresa": srv_emp.strip(),
+                                    "detalle": srv_det.strip(),
+                                    "autor": current_user_name,
+                                }
+                            )
+                            item["extras"] = new_ex
+                            if kind == "equipment":
+                                upsert_equipment(item, autor=autor_str)
+                            else:
+                                upsert_fixed_facility(item, autor=autor_str)
+                            st.success("✅ Servicio agregado a esta locación.")
+                            st.rerun()
+
+        with col_edit_or_sugg:
+            if is_owner:
+                with st.expander("✏️ Editar este punto", expanded=False):
+                    with st.form(f"form_pin_edit_{pid}"):
+                        ed_coords = st.text_input("Coordenadas actuales (o link Google Maps):", value=f"{item.get('lat', '')}, {item.get('lon', '')}")
+                        ed_det = st.text_area("Detalles operativos:", value=str(item.get("detalles") or ""), height=65)
+                        ed_est = item.get("estado", "activo")
+                        if kind == "equipment":
+                            est_opts = ["activo", "en_base", "inactivo"]
+                            ed_est = st.selectbox("Estado:", options=est_opts, index=est_opts.index(ed_est) if ed_est in est_opts else 0)
+                        if st.form_submit_button("💾 Guardar cambios", type="primary", use_container_width=True):
+                            p_ed = extraer_coordenadas_fn(ed_coords.strip()) if ed_coords.strip() else None
+                            if p_ed and p_ed[0] is not None:
+                                item["lat"], item["lon"] = float(p_ed[0]), float(p_ed[1])
+                                ry, ro = resolve_area_operadora(item["lat"], item["lon"], gdf_completo, col_nombre, col_operadora)
+                                item["yacimiento"], item["operadora"] = ry, ro
+                            item["detalles"] = ed_det.strip()
+                            if kind == "equipment":
+                                item["estado"] = ed_est
+                                upsert_equipment(item, autor=current_user_name)
+                            else:
+                                upsert_fixed_facility(item, autor=current_user_name)
+                            st.success("✅ Punto actualizado.")
+                            st.rerun()
+            else:
+                with st.expander("💬 Sugerir cambio o corrección al autor", expanded=False):
+                    with st.form(f"form_pin_suggest_{pid}"):
+                        sg_txt = st.text_area("Sugerencia o novedad detectada en campo:", placeholder="Indicá el cambio sugerido o actualización observada", height=70)
+                        if st.form_submit_button("Enviar sugerencia", type="primary", use_container_width=True):
+                            if not sg_txt.strip():
+                                st.error("Escribí una sugerencia antes de enviar.")
+                            else:
+                                new_sugg = list(sugg_list)
+                                new_sugg.append(
+                                    {
+                                        "autor": current_user_name,
+                                        "fecha": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                                        "texto": sg_txt.strip(),
+                                    }
+                                )
+                                item["suggestions"] = new_sugg
+                                if kind == "equipment":
+                                    upsert_equipment(item, autor=autor_str)
+                                else:
+                                    upsert_fixed_facility(item, autor=autor_str)
+                                st.success("✅ Sugerencia registrada para el autor.")
+                                st.rerun()
 
 
 def render_gps_capture_widget() -> None:
@@ -465,7 +751,7 @@ def render_collaborative_tab(
                 eq_name = st.text_input(
                     "Nombre / Interno del Equipo Principal *",
                     value=selected_eq.get("nombre", "") if selected_eq else "",
-                    placeholder="Ej: F10, Set Frac 04, CT-12",
+                    placeholder="Código o nombre del equipo",
                 )
             with c3:
                 def_fam_idx = FAMILY_NAMES.index(selected_eq["familia"]) if (selected_eq and selected_eq.get("familia") in FAMILY_NAMES) else 0
@@ -482,7 +768,7 @@ def render_collaborative_tab(
                 coords_txt = st.text_input(
                     "Ubicación Actual (GPS copiado, Link de Google Maps o Coordenadas Decimal / GMS):",
                     value=default_coords_str,
-                    placeholder="Ej: -38.3412, -68.8123 o pegá un link de Google Maps",
+                    placeholder="Latitud, Longitud o link de Google Maps",
                 )
             with c5:
                 est_opts = ["activo", "en_base", "inactivo"]
@@ -514,9 +800,9 @@ def render_collaborative_tab(
                 num_rows="dynamic",
                 use_container_width=True,
                 column_config={
-                    "tipo": st.column_config.SelectboxColumn("Tipo / Servicio Adicional", options=FAMILY_NAMES + ["Arena / Proppant", "Agua / Bombas", "Otro Servicio"], default="Wireline"),
-                    "empresa": st.column_config.TextColumn("Empresa Adicional (ej: SLB, Halliburton)"),
-                    "detalle": st.column_config.TextColumn("Detalle (ej: Arena en cajas, A granel, Perfilaje)"),
+                    "tipo": st.column_config.SelectboxColumn("Tipo / Servicio Adicional", options=FAMILY_NAMES + ["Provisión de insumos", "Soporte operativo", "Otro Servicio"], default="Wireline"),
+                    "empresa": st.column_config.TextColumn("Empresa Adicional"),
+                    "detalle": st.column_config.TextColumn("Detalle del servicio o modalidad"),
                 },
                 key="colab_extras_editor",
             )
@@ -524,7 +810,7 @@ def render_collaborative_tab(
             detalles_txt = st.text_area(
                 "Notas / Detalles Operativos de la Locación:",
                 value=selected_eq.get("detalles", "") if selected_eq else "",
-                placeholder="Ej: Operando con arena a granel, 2 generadores Sullair de soporte, acceso por RP 17...",
+                placeholder="Notas operativas, modalidad de trabajo o referencias de acceso",
                 height=75,
             )
 
@@ -566,6 +852,7 @@ def render_collaborative_tab(
                                 }
                             )
 
+                    _sso_p = st.session_state.get("_sullapps_sso_payload") or {}
                     payload = {
                         "id": selected_eq["id"] if selected_eq else "",
                         "nombre": eq_name.strip(),
@@ -585,6 +872,8 @@ def render_collaborative_tab(
                         "extras": clean_extras,
                         "detalles": detalles_txt.strip(),
                         "source": "colaborativo",
+                        "autor_avatar": str(_sso_p.get("avatar_url") or ""),
+                        "autor_color": str(_sso_p.get("avatar_color") or ""),
                     }
                     upsert_equipment(payload, autor=current_user_name)
                     st.success(f"✅ Aporte guardado por **{current_user_name}** para **{final_emp} — {eq_name.strip()}**.")
@@ -623,11 +912,11 @@ def render_collaborative_tab(
         with st.form("form_colab_planta_fija", clear_on_submit=False):
             fc1, fc2, fc3 = st.columns([1.4, 1.4, 1.2])
             with fc1:
-                fac_name = st.text_input("Nombre de la Planta / Instalación *", placeholder="Ej: PTC Loma Campana, EPF Bajada del Palo")
+                fac_name = st.text_input("Nombre de la Planta / Instalación *", placeholder="Nombre o código de la instalación")
             with fc2:
                 fac_type = st.selectbox("Tipo de Instalación Fija *", options=FIXED_FACILITY_TYPES)
             with fc3:
-                fac_emp = st.text_input("Operadora / Empresa", placeholder="Ej: YPF, Vista, Pluspetrol, PAE")
+                fac_emp = st.text_input("Operadora / Empresa", placeholder="Nombre de la empresa u operadora")
 
             fac_coords = st.text_input(
                 "Ubicación (Pegá las coordenadas del botón GPS In Situ, Link Google Maps o Decimal/GMS) *:",
@@ -636,11 +925,11 @@ def render_collaborative_tab(
                     if st.session_state.get("ultimas_coordenadas")
                     else ""
                 ),
-                placeholder="Ej: -38.341250, -68.812340",
+                placeholder="Latitud, Longitud o link de Google Maps",
             )
             fac_det = st.text_area(
                 "Detalles / Referencias de acceso / Equipos en sitio:",
-                placeholder="Ej: Ingreso por RP 17 km 42, requiere inducción en portería, 3 generadores Sullair instalados...",
+                placeholder="Referencias de acceso, observaciones o servicios en sitio",
                 height=70,
             )
             if st.form_submit_button("💾 Guardar Planta Fija en el Mapa", type="primary", use_container_width=True):
@@ -653,6 +942,7 @@ def render_collaborative_tab(
                     else:
                         flat_v, flon_v = float(p_fac[0]), float(p_fac[1])
                         fyac, fop = resolve_area_operadora(flat_v, flon_v, gdf_completo, col_nombre, col_operadora)
+                        _sso_p = st.session_state.get("_sullapps_sso_payload") or {}
                         upsert_fixed_facility(
                             {
                                 "nombre": fac_name.strip(),
@@ -664,6 +954,8 @@ def render_collaborative_tab(
                                 "operadora": fop or fac_emp.strip(),
                                 "detalles": fac_det.strip(),
                                 "visible": True,
+                                "autor_avatar": str(_sso_p.get("avatar_url") or ""),
+                                "autor_color": str(_sso_p.get("avatar_color") or ""),
                             },
                             autor=current_user_name,
                         )
@@ -871,11 +1163,11 @@ def render_admin_fleet_tab(
         with st.form("adm_form_company"):
             cc1, cc2 = st.columns(2)
             with cc1:
-                c_nom = st.text_input("Nombre de Empresa *", placeholder="Ej: Nabors")
-                c_base = st.text_input("Nombre de Base", placeholder="Ej: Base Nabors Neuquén")
+                c_nom = st.text_input("Nombre de Empresa *", placeholder="Nombre de la empresa")
+                c_base = st.text_input("Nombre de Base", placeholder="Nombre o referencia de la base")
             with cc2:
-                c_coords = st.text_input("Coordenadas de Base (Link Maps o Lat, Lon)", placeholder="-38.9125, -68.0985")
-                c_notas = st.text_input("Notas / Rubro", placeholder="Perforación / Fractura")
+                c_coords = st.text_input("Coordenadas de Base (Link Maps o Lat, Lon)", placeholder="Latitud, Longitud o link de Google Maps")
+                c_notas = st.text_input("Notas / Rubro", placeholder="Rubro o observaciones")
             if st.form_submit_button("💾 Guardar Empresa", type="primary"):
                 if not c_nom.strip():
                     st.error("Ingresá el nombre de la empresa.")
@@ -890,11 +1182,19 @@ def render_admin_fleet_tab(
                     st.rerun()
 
         if companies:
-            st.dataframe(
-                pd.DataFrame(companies)[["nombre", "base_nombre", "base_lat", "base_lon", "salesforce_id", "notas"]],
-                use_container_width=True,
-                hide_index=True,
-            )
+            st.markdown("##### 📋 Empresas Registradas")
+            for comp in companies:
+                ce1, ce2 = st.columns([4.5, 0.6])
+                with ce1:
+                    st.markdown(
+                        f"**{comp.get('nombre')}** "
+                        f"<span style='font-size:0.78rem;color:#64748B;'>· {comp.get('base_nombre') or 'Sin base'} · {comp.get('notas') or ''}</span>",
+                        unsafe_allow_html=True,
+                    )
+                with ce2:
+                    if st.button("🗑️", key=f"adm_del_comp_{comp['id']}", help="Eliminar empresa"):
+                        delete_company(comp["id"])
+                        st.rerun()
 
     # ------------------------------------------------------------------
     # SUB-TAB 3: BASES SULLAIR ARGENTINA

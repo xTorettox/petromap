@@ -50,10 +50,13 @@ from services.hp_kml_sync import sync_hp_kml_to_store
 from services.geo_helpers import FAMILY_NAMES, compute_staleness_alerts
 from services.fleet_ui import (
     add_fleet_and_bases_layers_to_map,
+    find_pin_by_coords,
     render_admin_fleet_tab,
     render_alerts_tab,
     render_collaborative_tab,
     render_icon_legend_strip,
+    render_interactive_family_bar,
+    render_selected_pin_panel,
 )
 
 _PETROMAPS_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -1376,7 +1379,7 @@ with st.sidebar:
             "Link de Maps, GMS o Decimales:",
             key="input_coords",
             on_change=programar_busqueda,
-            placeholder="https://maps.app.goo.gl/... o -38.33, -68.82",
+            placeholder="Link de Google Maps o coordenadas",
         )
     with c_go:
         st.markdown("<div style='height:27px'></div>", unsafe_allow_html=True)
@@ -1759,6 +1762,13 @@ folium.GeoJson(
     ),
 ).add_to(mapa)
 
+_fam_toggles = st.session_state.get("pm_family_toggles") or {f: True for f in FAMILY_NAMES}
+_effective_families = [f for f in FAMILY_NAMES if _fam_toggles.get(f, True)]
+if flt_familias:
+    _effective_families = [f for f in _effective_families if f in flt_familias]
+_eff_show_bases = show_sullair_bases and bool(_fam_toggles.get("Base / Logística", True))
+_eff_show_facs = show_fixed_facilities and bool(_fam_toggles.get("Planta / Instalación Fija", True))
+
 add_fleet_and_bases_layers_to_map(
     mapa=mapa,
     sullair_bases=puntos_fijos,
@@ -1766,14 +1776,14 @@ add_fleet_and_bases_layers_to_map(
     gdf_completo=gdf_completo,
     col_nombre=COL_NOMBRE,
     col_operadora=COL_OPERADORA,
-    show_sullair_bases=show_sullair_bases,
+    show_sullair_bases=_eff_show_bases,
     show_future_new=show_future_new,
     show_inactive_or_base=show_inactive_base,
     filter_companies=flt_empresas or None,
-    filter_families=flt_familias or None,
+    filter_families=_effective_families,
     filter_yacimientos=flt_yacimientos or None,
     fixed_facilities=fixed_facilities_all,
-    show_fixed_facilities=show_fixed_facilities,
+    show_fixed_facilities=_eff_show_facs,
     layer_control_collapsed=True,
 )
 
@@ -1870,7 +1880,7 @@ elif _active_view == "⚙️ Administración de Flotas" and st.session_state.usu
     )
     st.stop()
 
-render_icon_legend_strip()
+render_interactive_family_bar()
 
 if st.session_state.ultimas_coordenadas:
     lat_act, lon_act = st.session_state.ultimas_coordenadas
@@ -2075,14 +2085,42 @@ _folium_kwargs = {
     "width": None,
     "use_container_width": True,
     "height": 600,
-    "returned_objects": ["last_active_drawing", "last_clicked"],
+    "returned_objects": ["last_active_drawing", "last_clicked", "last_object_clicked"],
 }
 if st.session_state.get("_skip_viewport_sync", False):
     _folium_kwargs["center"] = st.session_state.map_center
     _folium_kwargs["zoom"] = st.session_state.map_zoom
 
-st_folium(mapa, **_folium_kwargs)
+_map_ret = st_folium(mapa, **_folium_kwargs)
 st.session_state._skip_viewport_sync = False
+
+# Detectar clic sobre cualquier pin de equipo o planta fija para abrir su ficha completa
+if isinstance(_map_ret, dict):
+    _obj_clk = _map_ret.get("last_object_clicked")
+    if isinstance(_obj_clk, dict) and _obj_clk.get("lat") is not None and _obj_clk.get("lng") is not None:
+        _clk_sig = (round(float(_obj_clk["lat"]), 6), round(float(_obj_clk["lng"]), 6))
+        if _clk_sig != st.session_state.get("_last_pin_click_sig"):
+            _matched_pin = find_pin_by_coords(
+                float(_obj_clk["lat"]),
+                float(_obj_clk["lng"]),
+                equipment_all,
+                fixed_facilities_all,
+            )
+            if _matched_pin:
+                st.session_state["_last_pin_click_sig"] = _clk_sig
+                st.session_state["pm_selected_pin"] = _matched_pin
+
+if st.session_state.get("pm_selected_pin"):
+    render_selected_pin_panel(
+        pin_ref=st.session_state["pm_selected_pin"],
+        current_user_name=st.session_state.get("nombre_usuario") or "Usuario SullApps",
+        is_admin=(st.session_state.usuario == "admin"),
+        sullair_bases=puntos_fijos,
+        gdf_completo=gdf_completo,
+        extraer_coordenadas_fn=extraer_coordenadas,
+        col_nombre=COL_NOMBRE,
+        col_operadora=COL_OPERADORA,
+    )
 
 # ==============================================================================
 # 12. CONSTRUCTOR INTUITIVO DE LISTADO + EXPORTACIÓN (PNG, PDF, CSV)
