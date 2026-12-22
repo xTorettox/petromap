@@ -115,6 +115,19 @@ def render_icon_legend_strip() -> None:
     )
 
 
+def _resolve_live_author_avatar(autor: str, saved_avatar: str, saved_color: str) -> tuple[str, str]:
+    """Si el registro no tiene avatar guardado pero pertenece al usuario activo en sesión SSO, usa su foto viva."""
+    av = str(saved_avatar or "").strip()
+    col = str(saved_color or "").strip()
+    if av:
+        return av, col
+    sso_p = st.session_state.get("_sullapps_sso_payload") or {}
+    curr_name = str(sso_p.get("display_name") or st.session_state.get("nombre_usuario") or "").strip().lower()
+    if curr_name and str(autor or "").strip().lower() == curr_name:
+        return str(sso_p.get("avatar_url") or ""), str(sso_p.get("avatar_color") or col)
+    return av, col
+
+
 def add_fleet_and_bases_layers_to_map(
     mapa: folium.Map,
     sullair_bases: List[Dict[str, Any]],
@@ -229,6 +242,9 @@ def add_fleet_and_bases_layers_to_map(
             estado = str(eq.get("estado") or "activo")
             nombre = str(eq.get("nombre") or "Equipo")
 
+            eq_autor = str(eq.get("autor") or "")
+            eq_av, eq_col = _resolve_live_author_avatar(eq_autor, str(eq.get("autor_avatar") or ""), str(eq.get("autor_color") or ""))
+
             tt = build_pin_tooltip_html(
                 title=nombre,
                 empresa=empresa,
@@ -242,10 +258,10 @@ def add_fleet_and_bases_layers_to_map(
                 operadora=op,
                 extras=eq.get("extras") or [],
                 detalles=str(eq.get("detalles") or ""),
-                autor=str(eq.get("autor") or ""),
+                autor=eq_autor,
                 updated_at=str(eq.get("updated_at") or ""),
-                autor_avatar=str(eq.get("autor_avatar") or ""),
-                autor_color=str(eq.get("autor_color") or ""),
+                autor_avatar=eq_av,
+                autor_color=eq_col,
             )
             pop = build_pin_popup_html(
                 title=nombre,
@@ -260,10 +276,10 @@ def add_fleet_and_bases_layers_to_map(
                 operadora=op,
                 extras=eq.get("extras") or [],
                 detalles=str(eq.get("detalles") or ""),
-                autor=str(eq.get("autor") or ""),
+                autor=eq_autor,
                 updated_at=str(eq.get("updated_at") or ""),
-                autor_avatar=str(eq.get("autor_avatar") or ""),
-                autor_color=str(eq.get("autor_color") or ""),
+                autor_avatar=eq_av,
+                autor_color=eq_col,
             )
             folium.Marker(
                 location=[lat, lon],
@@ -359,6 +375,9 @@ def add_fleet_and_bases_layers_to_map(
             femp = str(fac.get("empresa") or fop or "Operadora")
             fnom = str(fac.get("nombre") or "Instalación Fija")
 
+            fac_autor = str(fac.get("autor") or "")
+            fac_av, fac_col = _resolve_live_author_avatar(fac_autor, str(fac.get("autor_avatar") or ""), str(fac.get("autor_color") or ""))
+
             tt = build_pin_tooltip_html(
                 title=fnom,
                 empresa=femp,
@@ -372,10 +391,10 @@ def add_fleet_and_bases_layers_to_map(
                 operadora=fop or femp,
                 extras=fac.get("extras") or [],
                 detalles=f"{ftipo}" + (f" — {fac.get('detalles')}" if fac.get("detalles") else ""),
-                autor=str(fac.get("autor") or ""),
+                autor=fac_autor,
                 updated_at=str(fac.get("updated_at") or ""),
-                autor_avatar=str(fac.get("autor_avatar") or ""),
-                autor_color=str(fac.get("autor_color") or ""),
+                autor_avatar=fac_av,
+                autor_color=fac_col,
             )
             pop = build_pin_popup_html(
                 title=fnom,
@@ -390,10 +409,10 @@ def add_fleet_and_bases_layers_to_map(
                 operadora=fop or femp,
                 extras=fac.get("extras") or [],
                 detalles=f"{ftipo}" + (f" — {fac.get('detalles')}" if fac.get("detalles") else ""),
-                autor=str(fac.get("autor") or ""),
+                autor=fac_autor,
                 updated_at=str(fac.get("updated_at") or ""),
-                autor_avatar=str(fac.get("autor_avatar") or ""),
-                autor_color=str(fac.get("autor_color") or ""),
+                autor_avatar=fac_av,
+                autor_color=fac_col,
             )
             folium.Marker(
                 location=[flat, flon],
@@ -496,7 +515,8 @@ def render_selected_pin_panel(
             )
             sub_tipo = item.get("familia") if kind == "equipment" else item.get("tipo", "Instalación Fija")
             st.markdown(f"#### 📍 Ficha de Locación: **{titulo_ficha}**")
-            av_html = build_author_avatar_html(autor_str, str(item.get("autor_avatar") or ""), str(item.get("autor_color") or ""), size=22)
+            p_av, p_col = _resolve_live_author_avatar(autor_str, str(item.get("autor_avatar") or ""), str(item.get("autor_color") or ""))
+            av_html = build_author_avatar_html(autor_str, p_av, p_col, size=22)
             st.markdown(
                 f'<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;font-size:0.86rem;">'
                 f'<span><b>Empresa:</b> {item.get("empresa") or "—"}</span> · '

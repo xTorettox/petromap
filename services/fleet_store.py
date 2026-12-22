@@ -58,9 +58,12 @@ CREATE TABLE IF NOT EXISTS pm_equipment (
     next_operadora TEXT DEFAULT '',
     next_label TEXT DEFAULT '',
     extras JSONB DEFAULT '[]'::jsonb,
+    suggestions JSONB DEFAULT '[]'::jsonb,
     detalles TEXT DEFAULT '',
     source TEXT DEFAULT 'manual',
     autor TEXT DEFAULT 'Sistema',
+    autor_avatar TEXT DEFAULT '',
+    autor_color TEXT DEFAULT '',
     location_updated_at TIMESTAMPTZ DEFAULT NOW(),
     updated_at TIMESTAMPTZ DEFAULT NOW()
 );
@@ -86,8 +89,12 @@ CREATE TABLE IF NOT EXISTS pm_fixed_facilities (
     yacimiento TEXT DEFAULT '',
     operadora TEXT DEFAULT '',
     detalles TEXT DEFAULT '',
+    extras JSONB DEFAULT '[]'::jsonb,
+    suggestions JSONB DEFAULT '[]'::jsonb,
     visible BOOLEAN DEFAULT TRUE,
     autor TEXT DEFAULT 'Sistema',
+    autor_avatar TEXT DEFAULT '',
+    autor_color TEXT DEFAULT '',
     updated_at TIMESTAMPTZ DEFAULT NOW()
 );
 

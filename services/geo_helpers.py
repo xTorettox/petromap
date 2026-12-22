@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import html
 import math
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional, Tuple
 
 import folium
@@ -255,6 +255,21 @@ def _format_estado_badge(estado: str, is_future: bool = False) -> str:
     return '<span style="background:#DCFCE7;color:#166534;border:1px solid #4ADE80;padding:1px 6px;border-radius:999px;font-size:10px;font-weight:800;">OPERATIVO ACTUAL</span>'
 
 
+def _format_arg_dt(ts_raw: str, with_time: bool = False) -> str:
+    """Convierte un timestamp ISO UTC a hora Argentina (UTC-3) en formato DD/MM/AAAA [HH:MM]."""
+    s = str(ts_raw or "").strip()
+    if not s:
+        return ""
+    try:
+        dt = datetime.fromisoformat(s.replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        dt_arg = dt.astimezone(timezone(timedelta(hours=-3)))
+        return dt_arg.strftime("%d/%m/%Y %H:%M") if with_time else dt_arg.strftime("%d/%m/%Y")
+    except ValueError:
+        return s[:16].replace("T", " ") if with_time else s[:10]
+
+
 def _author_initials(name: str) -> str:
     parts = [p for p in str(name or "").replace("(", " ").replace(")", " ").split() if p]
     if len(parts) >= 2:
@@ -362,7 +377,7 @@ def build_pin_tooltip_html(
         f'  </div>'
     )
     if autor:
-        upd_short = str(updated_at or "")[:10]
+        upd_short = _format_arg_dt(updated_at, with_time=False)
         av_html = build_author_avatar_html(autor, autor_avatar, autor_color, size=18)
         lines.append(
             f'  <div style="margin-top:4px;font-size:10.5px;color:#64748B;display:flex;align-items:center;gap:5px;">'
@@ -432,7 +447,7 @@ def build_pin_popup_html(
 
     autor_html = ""
     if autor:
-        upd_short = str(updated_at or "")[:16].replace("T", " ")
+        upd_short = _format_arg_dt(updated_at, with_time=True)
         av_html = build_author_avatar_html(autor, autor_avatar, autor_color, size=22)
         autor_html = (
             f'<div style="margin-top:7px;padding-top:5px;border-top:1px solid #E2E8F0;font-size:11px;color:#64748B;display:flex;align-items:center;gap:6px;">'
