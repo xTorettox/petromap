@@ -16,7 +16,7 @@ from typing import Any, Dict, List, Optional, Tuple
 import requests
 import streamlit as st
 
-from .geo_helpers import haversine_km
+from .geo_helpers import classify_fixed_facility_type, decimal_to_gms, haversine_km
 
 _BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 _DATA_DIR = os.path.join(_BASE_DIR, "data")
@@ -86,17 +86,32 @@ CREATE TABLE IF NOT EXISTS pm_fixed_facilities (
     empresa TEXT DEFAULT '',
     lat DOUBLE PRECISION NOT NULL,
     lon DOUBLE PRECISION NOT NULL,
+    coordenadas_gms TEXT DEFAULT '',
     yacimiento TEXT DEFAULT '',
     operadora TEXT DEFAULT '',
     detalles TEXT DEFAULT '',
     extras JSONB DEFAULT '[]'::jsonb,
     suggestions JSONB DEFAULT '[]'::jsonb,
     visible BOOLEAN DEFAULT TRUE,
+    fuente_datos TEXT DEFAULT 'manual',
+    external_id TEXT DEFAULT '',
+    ultima_sincronizacion TIMESTAMPTZ,
     autor TEXT DEFAULT 'Sistema',
     autor_avatar TEXT DEFAULT '',
     autor_color TEXT DEFAULT '',
     updated_at TIMESTAMPTZ DEFAULT NOW()
 );
+
+-- Migración idempotente para tablas existentes en Supabase
+ALTER TABLE pm_fixed_facilities
+    ADD COLUMN IF NOT EXISTS coordenadas_gms TEXT DEFAULT '',
+    ADD COLUMN IF NOT EXISTS fuente_datos TEXT DEFAULT 'manual',
+    ADD COLUMN IF NOT EXISTS external_id TEXT DEFAULT '',
+    ADD COLUMN IF NOT EXISTS ultima_sincronizacion TIMESTAMPTZ,
+    ADD COLUMN IF NOT EXISTS extras JSONB DEFAULT '[]'::jsonb,
+    ADD COLUMN IF NOT EXISTS suggestions JSONB DEFAULT '[]'::jsonb,
+    ADD COLUMN IF NOT EXISTS autor_avatar TEXT DEFAULT '',
+    ADD COLUMN IF NOT EXISTS autor_color TEXT DEFAULT '';
 
 CREATE TABLE IF NOT EXISTS pm_sync_meta (
     key TEXT PRIMARY KEY,
@@ -499,23 +514,35 @@ def upsert_fixed_facility(fac: Dict[str, Any], autor: str = "Sistema") -> Dict[s
         existing = next((x for x in all_fac if str(x.get("nombre", "")).strip().lower() == nombre.lower()), None)
     final_id = fac_id or (existing["id"] if existing else f"fac_{_slugify(nombre)}")
 
+    raw_tipo = str(fac.get("tipo") or (existing.get("tipo") if existing else "")).strip()
+    detalles_clean = str(fac.get("detalles") if "detalles" in fac else (existing.get("detalles", "") if existing else "")).strip()
+    tipo_final = classify_fixed_facility_type(nombre, detalles_clean, raw_tipo)
+    gms_str = str(fac.get("coordenadas_gms") or "").strip() or decimal_to_gms(lat, lon)
+    fuente_datos = str(fac.get("fuente_datos") or (existing.get("fuente_datos") if existing else "manual") or "manual").strip().lower()
+    external_id = str(fac.get("external_id") if "external_id" in fac else (existing.get("external_id", "") if existing else "")).strip()
+    ultima_sync = fac.get("ultima_sincronizacion") if "ultima_sincronizacion" in fac else (existing.get("ultima_sincronizacion") if existing else None)
+
     rec = {
         "id": final_id,
         "nombre": nombre,
-        "tipo": str(fac.get("tipo") or (existing.get("tipo") if existing else "PTC (Planta de Tratamiento de Crudo)")).strip(),
+        "tipo": tipo_final,
         "empresa": str(fac.get("empresa") or (existing.get("empresa", "") if existing else "")).strip(),
         "lat": lat,
         "lon": lon,
+        "coordenadas_gms": gms_str,
         "yacimiento": str(fac.get("yacimiento") or (existing.get("yacimiento", "") if existing else "")).strip(),
         "operadora": str(fac.get("operadora") or (existing.get("operadora", "") if existing else "")).strip(),
-        "detalles": str(fac.get("detalles") if "detalles" in fac else (existing.get("detalles", "") if existing else "")).strip(),
+        "detalles": detalles_clean,
         "extras": fac.get("extras") if isinstance(fac.get("extras"), list) else (existing.get("extras", []) if existing else []),
         "suggestions": fac.get("suggestions") if isinstance(fac.get("suggestions"), list) else (existing.get("suggestions", []) if existing else []),
         "visible": bool(fac.get("visible", existing.get("visible", True) if existing else True)),
+        "fuente_datos": fuente_datos,
+        "external_id": external_id,
+        "ultima_sincronizacion": ultima_sync,
         "autor": str(autor or fac.get("autor") or (existing.get("autor") if existing else "Sistema")),
         "autor_avatar": str(fac.get("autor_avatar") if "autor_avatar" in fac else (existing.get("autor_avatar", "") if existing else "")).strip(),
         "autor_color": str(fac.get("autor_color") if "autor_color" in fac else (existing.get("autor_color", "") if existing else "")).strip(),
-        "updated_at": _now_iso(),
+        "updated_at": str(fac.get("updated_at") or _now_iso()),
     }
 
     all_fac = [x for x in all_fac if x.get("id") != final_id]
@@ -528,11 +555,87 @@ def upsert_fixed_facility(fac: Dict[str, Any], autor: str = "Sistema") -> Dict[s
         try:
             r_sb = requests.post(f"{sb_url}/rest/v1/pm_fixed_facilities?on_conflict=id", headers=headers, json=[rec], timeout=5)
             if r_sb.status_code >= 400:
-                rec_compat = {k: v for k, v in rec.items() if k not in ("autor_avatar", "autor_color", "extras", "suggestions")}
+                rec_compat = {
+                    k: v
+                    for k, v in rec.items()
+                    if k not in ("autor_avatar", "autor_color", "extras", "suggestions", "coordenadas_gms", "fuente_datos", "external_id", "ultima_sincronizacion")
+                }
                 requests.post(f"{sb_url}/rest/v1/pm_fixed_facilities?on_conflict=id", headers=headers, json=[rec_compat], timeout=5)
         except Exception:
             pass
     return rec
+
+
+def migrate_and_classify_fixed_facilities() -> Dict[str, int]:
+    """
+    Migración idempotente:
+    1. Mueve registros de `pm_equipment` con familia 'Planta / Instalación Fija',
+       'Base / Logística' o 'Almacén' hacia `pm_fixed_facilities`, preservando todos
+       sus atributos y clasificando su subtipo real.
+    2. Normaliza y reclasifica registros existentes en `pm_fixed_facilities` que
+       tengan tipo genérico ('Otra Instalación Fija', 'Base Operativa (Cliente)' o vacío)
+       y completa `coordenadas_gms` y `fuente_datos`.
+    """
+    fixed_fams = {"planta / instalación fija", "planta / instalacion fija", "base / logística", "base / logistica", "almacén", "almacen"}
+    migrated = 0
+    reclassified = 0
+
+    all_eq = load_equipment()
+    for eq in list(all_eq):
+        fam_low = str(eq.get("familia") or "").strip().lower()
+        if fam_low not in fixed_fams:
+            continue
+        if eq.get("lat") is None or eq.get("lon") is None:
+            continue
+        inferred = classify_fixed_facility_type(
+            str(eq.get("nombre") or ""),
+            str(eq.get("detalles") or ""),
+            "",
+        )
+        upsert_fixed_facility(
+            {
+                "nombre": eq.get("nombre", ""),
+                "tipo": inferred,
+                "empresa": eq.get("empresa", ""),
+                "lat": float(eq["lat"]),
+                "lon": float(eq["lon"]),
+                "yacimiento": eq.get("yacimiento", ""),
+                "operadora": eq.get("operadora", ""),
+                "detalles": eq.get("detalles", ""),
+                "extras": eq.get("extras") or [],
+                "suggestions": eq.get("suggestions") or [],
+                "visible": bool(eq.get("visible", True)),
+                "fuente_datos": "manual",
+                "autor": eq.get("autor", "Sistema"),
+                "autor_avatar": eq.get("autor_avatar", ""),
+                "autor_color": eq.get("autor_color", ""),
+                "updated_at": eq.get("updated_at") or _now_iso(),
+            },
+            autor=str(eq.get("autor") or "Sistema"),
+        )
+        delete_equipment(str(eq.get("id")))
+        migrated += 1
+
+    all_fac = load_fixed_facilities()
+    for fac in list(all_fac):
+        old_tipo = str(fac.get("tipo") or "").strip()
+        new_tipo = old_tipo
+        if old_tipo in ("", "Otra Instalación Fija", "Base Operativa (Cliente)", "Planta / Instalación Fija", "Base / Logística"):
+            raw_hint = "Base Operativa / Logística" if old_tipo in ("Base Operativa (Cliente)", "Base / Logística") else ""
+            new_tipo = classify_fixed_facility_type(str(fac.get("nombre") or ""), str(fac.get("detalles") or ""), raw_hint)
+
+        needs_gms = not str(fac.get("coordenadas_gms") or "").strip()
+        needs_fuente = not str(fac.get("fuente_datos") or "").strip()
+        if new_tipo != old_tipo or needs_gms or needs_fuente:
+            fac["tipo"] = new_tipo
+            if needs_gms and fac.get("lat") is not None and fac.get("lon") is not None:
+                fac["coordenadas_gms"] = decimal_to_gms(float(fac["lat"]), float(fac["lon"]))
+            if needs_fuente:
+                fac["fuente_datos"] = "manual"
+            upsert_fixed_facility(fac, autor=str(fac.get("autor") or "Sistema"))
+            reclassified += 1
+
+    return {"migrated_from_equipment": migrated, "reclassified": reclassified}
 
 
 def delete_fixed_facility(fac_id: str) -> None:

@@ -45,9 +45,9 @@ from sullapps_ui import (
     render_sullapps_portal_notice,
 )
 
-from services.fleet_store import load_equipment, load_fixed_facilities, load_sync_meta
+from services.fleet_store import load_equipment, load_fixed_facilities, load_sync_meta, migrate_and_classify_fixed_facilities
 from services.hp_kml_sync import sync_hp_kml_to_store
-from services.geo_helpers import FAMILY_NAMES, compute_staleness_alerts
+from services.geo_helpers import FAMILY_NAMES, MOBILE_FAMILY_NAMES, compute_staleness_alerts
 from services.fleet_ui import (
     add_fleet_and_bases_layers_to_map,
     find_pin_by_coords,
@@ -1424,6 +1424,7 @@ with st.sidebar:
     # --- 2B. CAPAS DE FLOTAS, EQUIPOS Y BASES SULLAIR ---
     @st.cache_data(ttl=1800, show_spinner=False)
     def _auto_sync_hp_startup(_nonce: int = 0) -> dict:
+        migrate_and_classify_fixed_facilities()
         return sync_hp_kml_to_store(gdf=gdf_completo, col_nombre=COL_NOMBRE, col_operadora=COL_OPERADORA)
 
     _hp_startup_meta = _auto_sync_hp_startup(st.session_state.get("_hp_sync_nonce", 0))
@@ -1434,7 +1435,9 @@ with st.sidebar:
     with st.expander("🚜 Capas de Flotas y Bases Sullair", expanded=True):
         show_sullair_bases = st.toggle("🏢 Bases Sullair Argentina", value=True, key="tog_sullair_bases")
         show_fixed_facilities = st.toggle("🏭 Plantas Fijas (PTC/PTG/CPF/EPF/Satélite)", value=True, key="tog_fixed_facilities")
+        show_warehouses = st.toggle("📦 Almacenes", value=True, key="tog_warehouses")
         show_future_new = st.toggle("📌 Próximas Locaciones (NEW)", value=True, key="tog_future_new")
+        show_wms_ductos = st.toggle("🛢️ Ductos Troncales Neuquén (WMS)", value=False, key="tog_wms_ductos")
         show_inactive_base = st.toggle("🏠 Mostrar En Base / Inactivos", value=False, key="tog_show_inactive")
 
         all_emp_opts = sorted({str(e.get("empresa") or "").strip() for e in equipment_all if e.get("empresa")})
@@ -1448,10 +1451,10 @@ with st.sidebar:
             key="flt_fleet_empresas",
         )
         flt_familias = st.multiselect(
-            "Filtrar por Familia de Equipo:",
-            options=FAMILY_NAMES,
+            "Filtrar por Familia de Equipo Móvil:",
+            options=MOBILE_FAMILY_NAMES,
             default=[],
-            placeholder="Todas las familias",
+            placeholder="Todas las familias móviles",
             key="flt_fleet_familias",
         )
         flt_yacimientos = st.multiselect(
@@ -1777,11 +1780,12 @@ folium.GeoJson(
 ).add_to(mapa)
 
 _fam_toggles = st.session_state.get("pm_family_toggles") or {f: True for f in FAMILY_NAMES}
-_effective_families = [f for f in FAMILY_NAMES if _fam_toggles.get(f, True)]
+_effective_families = [f for f in MOBILE_FAMILY_NAMES if _fam_toggles.get(f, True)]
 if flt_familias:
     _effective_families = [f for f in _effective_families if f in flt_familias]
 _eff_show_bases = show_sullair_bases and bool(_fam_toggles.get("Base / Logística", True))
 _eff_show_facs = show_fixed_facilities and bool(_fam_toggles.get("Planta / Instalación Fija", True))
+_eff_show_wh = show_warehouses and bool(_fam_toggles.get("Almacén", True))
 
 _pres_mode = bool(st.session_state.get("pm_presentation_mode", False))
 
@@ -1800,6 +1804,8 @@ add_fleet_and_bases_layers_to_map(
     filter_yacimientos=flt_yacimientos or None,
     fixed_facilities=fixed_facilities_all,
     show_fixed_facilities=_eff_show_facs,
+    show_warehouses=_eff_show_wh,
+    show_wms_ductos=show_wms_ductos,
     layer_control_collapsed=(not _pres_mode),
 )
 

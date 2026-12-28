@@ -22,6 +22,7 @@ from .fleet_store import (
     load_equipment,
     load_fixed_facilities,
     load_sync_meta,
+    migrate_and_classify_fixed_facilities,
     promote_equipment_next_to_current,
     save_sullair_bases,
     upsert_company,
@@ -32,6 +33,7 @@ from .geo_helpers import (
     EQUIPMENT_FAMILIES,
     FAMILY_NAMES,
     FIXED_FACILITY_TYPES,
+    MOBILE_FAMILY_NAMES,
     build_author_avatar_html,
     build_gmaps_directions_url,
     build_pin_popup_html,
@@ -42,6 +44,7 @@ from .geo_helpers import (
     haversine_km,
     resolve_area_operadora,
 )
+from .gis_facilities_sync import WMS_NEUQUEN_URL, sync_gis_facilities
 from .hp_kml_sync import HP_KML_URL, sync_hp_kml_to_store
 from .salesforce_import import import_companies_from_salesforce_file
 from .sullair_go import SullairGoConnector
@@ -68,6 +71,7 @@ def render_interactive_family_bar() -> Dict[str, bool]:
         "Equipo Sullair": "Sullair",
         "Base / Logística": "Bases",
         "Planta / Instalación Fija": "Plantas Fijas",
+        "Almacén": "Almacenes",
     }
     dot_icons = {
         "Perforador (RIG)": "🔵",
@@ -79,6 +83,7 @@ def render_interactive_family_bar() -> Dict[str, bool]:
         "Equipo Sullair": "🟩",
         "Base / Logística": "🏢",
         "Planta / Instalación Fija": "🏭",
+        "Almacén": "📦",
     }
 
     cols = st.columns(len(FAMILY_NAMES))
@@ -143,6 +148,8 @@ def add_fleet_and_bases_layers_to_map(
     filter_yacimientos: Optional[List[str]] = None,
     fixed_facilities: Optional[List[Dict[str, Any]]] = None,
     show_fixed_facilities: bool = True,
+    show_warehouses: bool = True,
+    show_wms_ductos: bool = False,
     layer_control_collapsed: bool = True,
 ) -> None:
     """
@@ -357,70 +364,100 @@ def add_fleet_and_bases_layers_to_map(
                 ).add_to(fg_new)
         fg_new.add_to(mapa)
 
-    # 5. Capa independiente: Plantas Fijas e Instalaciones Operativas (PTC, PTG, CPF, EPF, Satélite, Bases)
+    # 5. Capas independientes: Plantas Fijas e Instalaciones Operativas + Almacenes
     visible_facs = [f for f in (fixed_facilities or []) if f.get("visible", True) and f.get("lat") is not None and f.get("lon") is not None]
-    if visible_facs:
-        fg_fac = folium.FeatureGroup(name=f"🏭 Plantas Fijas / Instalaciones ({len(visible_facs)})", show=show_fixed_facilities)
-        for fac in visible_facs:
-            flat = float(fac["lat"])
-            flon = float(fac["lon"])
-            fyac = str(fac.get("yacimiento") or "").strip()
-            fop = str(fac.get("operadora") or "").strip()
-            if not fyac or not fop:
-                r_yac, r_op = resolve_area_operadora(flat, flon, gdf_completo, col_nombre, col_operadora)
-                fyac = fyac or r_yac
-                fop = fop or r_op
+    warehouses = [f for f in visible_facs if str(f.get("tipo") or "").strip() == "Almacén"]
+    other_facs = [f for f in visible_facs if str(f.get("tipo") or "").strip() != "Almacén"]
 
-            ftipo = str(fac.get("tipo") or "Planta Fija")
-            femp = str(fac.get("empresa") or fop or "Operadora")
-            fnom = str(fac.get("nombre") or "Instalación Fija")
+    def _add_fac_marker(fac: Dict[str, Any], target_fg: folium.FeatureGroup) -> None:
+        flat = float(fac["lat"])
+        flon = float(fac["lon"])
+        fyac = str(fac.get("yacimiento") or "").strip()
+        fop = str(fac.get("operadora") or "").strip()
+        if not fyac or not fop:
+            r_yac, r_op = resolve_area_operadora(flat, flon, gdf_completo, col_nombre, col_operadora)
+            fyac = fyac or r_yac
+            fop = fop or r_op
 
-            fac_autor = str(fac.get("autor") or "")
-            fac_av, fac_col = _resolve_live_author_avatar(fac_autor, str(fac.get("autor_avatar") or ""), str(fac.get("autor_color") or ""))
+        ftipo = str(fac.get("tipo") or "Otra Instalación Fija").strip()
+        femp = str(fac.get("empresa") or fop or "Operadora")
+        fnom = str(fac.get("nombre") or "Instalación Fija")
+        fac_autor = str(fac.get("autor") or "")
+        fac_av, fac_col = _resolve_live_author_avatar(fac_autor, str(fac.get("autor_avatar") or ""), str(fac.get("autor_color") or ""))
 
-            tt = build_pin_tooltip_html(
-                title=fnom,
-                empresa=femp,
-                familia="Planta / Instalación Fija",
-                lat=flat,
-                lon=flon,
-                sullair_bases=sullair_bases,
-                estado="activo",
-                is_future=False,
-                yacimiento=fyac,
-                operadora=fop or femp,
-                extras=fac.get("extras") or [],
-                detalles=f"{ftipo}" + (f" — {fac.get('detalles')}" if fac.get("detalles") else ""),
-                autor=fac_autor,
-                updated_at=str(fac.get("updated_at") or ""),
-                autor_avatar=fac_av,
-                autor_color=fac_col,
-            )
-            pop = build_pin_popup_html(
-                title=fnom,
-                empresa=femp,
-                familia="Planta / Instalación Fija",
-                lat=flat,
-                lon=flon,
-                sullair_bases=sullair_bases,
-                estado="activo",
-                is_future=False,
-                yacimiento=fyac,
-                operadora=fop or femp,
-                extras=fac.get("extras") or [],
-                detalles=f"{ftipo}" + (f" — {fac.get('detalles')}" if fac.get("detalles") else ""),
-                autor=fac_autor,
-                updated_at=str(fac.get("updated_at") or ""),
-                autor_avatar=fac_av,
-                autor_color=fac_col,
-            )
-            folium.Marker(
-                location=[flat, flon],
-                tooltip=folium.Tooltip(tt, sticky=True),
-                popup=folium.Popup(pop, max_width=360),
-                icon=build_svg_pin_icon("Planta / Instalación Fija", is_future=False, estado="activo", label_badge=fnom[:14]),
-            ).add_to(fg_fac)
+        icon_fam = "Almacén" if ftipo == "Almacén" else ("Base / Logística" if ftipo == "Base Operativa / Logística" else "Planta / Instalación Fija")
+        det_clean = str(fac.get("detalles") or "").strip()
+
+        tt = build_pin_tooltip_html(
+            title=fnom,
+            empresa=femp,
+            familia=icon_fam,
+            subtipo_display=ftipo,
+            lat=flat,
+            lon=flon,
+            sullair_bases=sullair_bases,
+            estado="activo",
+            is_future=False,
+            yacimiento=fyac,
+            operadora=fop or femp,
+            extras=fac.get("extras") or [],
+            detalles=det_clean,
+            autor=fac_autor,
+            updated_at=str(fac.get("updated_at") or ""),
+            autor_avatar=fac_av,
+            autor_color=fac_col,
+        )
+        pop = build_pin_popup_html(
+            title=fnom,
+            empresa=femp,
+            familia=icon_fam,
+            subtipo_display=ftipo,
+            lat=flat,
+            lon=flon,
+            sullair_bases=sullair_bases,
+            estado="activo",
+            is_future=False,
+            yacimiento=fyac,
+            operadora=fop or femp,
+            extras=fac.get("extras") or [],
+            detalles=det_clean,
+            autor=fac_autor,
+            updated_at=str(fac.get("updated_at") or ""),
+            autor_avatar=fac_av,
+            autor_color=fac_col,
+        )
+        folium.Marker(
+            location=[flat, flon],
+            tooltip=folium.Tooltip(tt, sticky=True),
+            popup=folium.Popup(pop, max_width=360),
+            icon=build_svg_pin_icon(icon_fam, is_future=False, estado="activo", label_badge=fnom[:14]),
+        ).add_to(target_fg)
+
+    if other_facs:
+        fg_fac = folium.FeatureGroup(name=f"🏭 Plantas Fijas / Instalaciones ({len(other_facs)})", show=show_fixed_facilities)
+        for fac in other_facs:
+            _add_fac_marker(fac, fg_fac)
         fg_fac.add_to(mapa)
+
+    if warehouses:
+        fg_alm = folium.FeatureGroup(name=f"📦 Almacenes ({len(warehouses)})", show=show_warehouses)
+        for fac in warehouses:
+            _add_fac_marker(fac, fg_alm)
+        fg_alm.add_to(mapa)
+
+    # 6. Capa opcional liviana WMS: Ductos Troncales de Neuquén (sin guardar geometrías en BD)
+    if show_wms_ductos:
+        folium.WmsTileLayer(
+            url=WMS_NEUQUEN_URL,
+            name="🛢️ Ductos Troncales Neuquén (WMS)",
+            layers="Hidrocarburos:Ductos",
+            fmt="image/png",
+            transparent=True,
+            overlay=True,
+            control=True,
+            show=True,
+            attr="Subsecretaría de Hidrocarburos de Neuquén",
+        ).add_to(mapa)
 
     folium.LayerControl(position="topright", collapsed=layer_control_collapsed).add_to(mapa)
 
@@ -730,16 +767,15 @@ def render_collaborative_tab(
     """Pestaña colaborativa para que cualquier usuario aporte equipos móviles o plantas fijas (incluso con GPS in situ)."""
     st.markdown("### 🤝 Mapa Colaborativo — Aportar o Actualizar Locación")
     st.caption(
-        "Cualquier usuario de SullApps puede cargar un equipo móvil, enriquecer una locación existente "
-        "(ej. Set de Fractura + Wireline + arena a granel/cajas) o registrar una **Planta Fija** (PTC, PTG, CPF, EPF, Satélite) "
-        "incluso usando el **GPS del teléfono in situ**. Cada aporte queda firmado con tu nombre."
+        "Usá **🚜 Equipo / Locación Móvil** únicamente para activos móviles (perforadores, fractura, pulling, coiled tubing, wireline, workover, equipos Sullair). "
+        "Cualquier **planta fija, base operativa, oficina o almacén** se carga y edita exclusivamente en **🏭 Planta Fija / Base / Almacén**."
     )
     render_gps_capture_widget()
     render_icon_legend_strip()
 
     tab_col_eq, tab_col_fac = st.tabs([
         "🚜 Equipo / Locación Móvil",
-        "🏭 Planta Fija / Base Operativa (PTC, PTG, CPF, EPF, Satélite)",
+        "🏭 Planta Fija / Base / Almacén",
     ])
 
     companies = load_companies()
@@ -774,8 +810,8 @@ def render_collaborative_tab(
                     placeholder="Código o nombre del equipo",
                 )
             with c3:
-                def_fam_idx = FAMILY_NAMES.index(selected_eq["familia"]) if (selected_eq and selected_eq.get("familia") in FAMILY_NAMES) else 0
-                fam_sel = st.selectbox("Familia / Tipo de Equipo *", options=FAMILY_NAMES, index=def_fam_idx)
+                def_fam_idx = MOBILE_FAMILY_NAMES.index(selected_eq["familia"]) if (selected_eq and selected_eq.get("familia") in MOBILE_FAMILY_NAMES) else 0
+                fam_sel = st.selectbox("Familia / Tipo de Equipo Móvil *", options=MOBILE_FAMILY_NAMES, index=def_fam_idx)
 
             c4, c5 = st.columns([2, 1])
             with c4:
@@ -922,37 +958,64 @@ def render_collaborative_tab(
             st.dataframe(pd.DataFrame(rows_view), use_container_width=True, hide_index=True)
 
     # ------------------------------------------------------------------
-    # SUB-TAB COLABORATIVO 2: PLANTAS FIJAS / INSTALACIONES OPERATIVAS
+    # SUB-TAB COLABORATIVO 2: PLANTAS FIJAS / BASES / ALMACENES (ALTA + EDICIÓN)
     # ------------------------------------------------------------------
     with tab_col_fac:
-        st.markdown("#### 🏭 Registrar Planta Fija o Base Operativa (PTC, PTG, CPF, EPF, Satélite)")
-        st.caption("Las instalaciones fijas se muestran en su propia capa del mapa y no generan alertas de permanencia.")
+        st.markdown("#### 🏭 Planta Fija / Base / Almacén")
+        st.caption(
+            "Registrá o editá cualquier instalación fija de la cuenca (PTC, PTG, CPF, EPF, Satélite, Compresora, "
+            "Inyección, Almacén, Base Operativa, Gerencia o Refinería). Se muestran en capas independientes y no disparan alertas de permanencia."
+        )
         fixed_facs = load_fixed_facilities()
+
+        fac_mode = st.radio(
+            "¿Qué querés hacer?",
+            options=["➕ Cargar nueva instalación fija", "✏️ Editar / Enriquecer instalación fija existente"],
+            horizontal=True,
+            key="colab_fac_mode_radio",
+        )
+        selected_fac: Optional[Dict[str, Any]] = None
+        if "existente" in fac_mode and fixed_facs:
+            fac_labels = {f"{f.get('nombre', '')} — {f.get('tipo', '')} ({f.get('empresa') or f.get('operadora') or '—'})": f for f in fixed_facs}
+            sel_fac_lbl = st.selectbox("Seleccionar instalación fija a editar:", options=list(fac_labels.keys()), key="colab_sel_fac")
+            selected_fac = fac_labels[sel_fac_lbl]
 
         with st.form("form_colab_planta_fija", clear_on_submit=False):
             fc1, fc2, fc3 = st.columns([1.4, 1.4, 1.2])
             with fc1:
-                fac_name = st.text_input("Nombre de la Planta / Instalación *", placeholder="Nombre o código de la instalación")
+                fac_name = st.text_input(
+                    "Nombre de la Planta / Base / Almacén *",
+                    value=selected_fac.get("nombre", "") if selected_fac else "",
+                    placeholder="Nombre o código de la instalación",
+                )
             with fc2:
-                fac_type = st.selectbox("Tipo de Instalación Fija *", options=FIXED_FACILITY_TYPES)
+                def_ft_idx = FIXED_FACILITY_TYPES.index(selected_fac["tipo"]) if (selected_fac and selected_fac.get("tipo") in FIXED_FACILITY_TYPES) else 0
+                fac_type = st.selectbox("Tipo de Instalación Fija *", options=FIXED_FACILITY_TYPES, index=def_ft_idx)
             with fc3:
-                fac_emp = st.text_input("Operadora / Empresa", placeholder="Nombre de la empresa u operadora")
+                fac_emp = st.text_input(
+                    "Operadora / Empresa",
+                    value=(selected_fac.get("empresa") or selected_fac.get("operadora") or "") if selected_fac else "",
+                    placeholder="Nombre de la empresa u operadora",
+                )
+
+            def_fac_coords = ""
+            if selected_fac and selected_fac.get("lat") is not None and selected_fac.get("lon") is not None:
+                def_fac_coords = f"{selected_fac['lat']}, {selected_fac['lon']}"
+            elif st.session_state.get("ultimas_coordenadas"):
+                def_fac_coords = f"{st.session_state['ultimas_coordenadas'][0]:.6f}, {st.session_state['ultimas_coordenadas'][1]:.6f}"
 
             fac_coords = st.text_input(
-                "Ubicación (Pegá las coordenadas del botón GPS In Situ, Link Google Maps o Decimal/GMS) *:",
-                value=(
-                    f"{st.session_state['ultimas_coordenadas'][0]:.6f}, {st.session_state['ultimas_coordenadas'][1]:.6f}"
-                    if st.session_state.get("ultimas_coordenadas")
-                    else ""
-                ),
+                "Ubicación (GPS In Situ, Link Google Maps o Decimal/GMS) *:",
+                value=def_fac_coords,
                 placeholder="Latitud, Longitud o link de Google Maps",
             )
             fac_det = st.text_area(
                 "Detalles / Referencias de acceso / Equipos en sitio:",
+                value=selected_fac.get("detalles", "") if selected_fac else "",
                 placeholder="Referencias de acceso, observaciones o servicios en sitio",
                 height=70,
             )
-            if st.form_submit_button("💾 Guardar Planta Fija en el Mapa", type="primary", use_container_width=True):
+            if st.form_submit_button("💾 Guardar Instalación Fija en el Mapa", type="primary", use_container_width=True):
                 if not fac_name.strip() or not fac_coords.strip():
                     st.error("Completá el nombre y las coordenadas de la instalación.")
                 else:
@@ -965,6 +1028,7 @@ def render_collaborative_tab(
                         _sso_p = st.session_state.get("_sullapps_sso_payload") or {}
                         upsert_fixed_facility(
                             {
+                                "id": selected_fac["id"] if selected_fac else "",
                                 "nombre": fac_name.strip(),
                                 "tipo": fac_type,
                                 "empresa": fac_emp.strip() or fop,
@@ -974,21 +1038,20 @@ def render_collaborative_tab(
                                 "operadora": fop or fac_emp.strip(),
                                 "detalles": fac_det.strip(),
                                 "visible": True,
+                                "fuente_datos": "manual",
                                 "autor_avatar": str(_sso_p.get("avatar_url") or ""),
                                 "autor_color": str(_sso_p.get("avatar_color") or ""),
                             },
                             autor=current_user_name,
                         )
-                        st.success(f"✅ Planta fija **{fac_name.strip()}** guardada por **{current_user_name}**.")
+                        st.success(f"✅ Instalación fija **{fac_name.strip()}** ({fac_type}) guardada por **{current_user_name}**.")
                         st.rerun()
 
         if fixed_facs:
-            st.markdown("##### 📋 Plantas e Instalaciones Fijas Registradas")
-            st.dataframe(
-                pd.DataFrame(fixed_facs)[["nombre", "tipo", "empresa", "yacimiento", "operadora", "detalles", "autor", "updated_at"]],
-                use_container_width=True,
-                hide_index=True,
-            )
+            st.markdown("##### 📋 Plantas, Bases y Almacenes Registrados")
+            df_ff = pd.DataFrame(fixed_facs)
+            show_ff_cols = [c for c in ["nombre", "tipo", "empresa", "yacimiento", "operadora", "coordenadas_gms", "fuente_datos", "detalles", "autor"] if c in df_ff.columns]
+            st.dataframe(df_ff[show_ff_cols], use_container_width=True, hide_index=True)
 
 
 def render_alerts_tab(current_user_name: str) -> None:
@@ -1278,6 +1341,51 @@ def render_admin_fleet_tab(
                 st.rerun()
             else:
                 st.error(f"Error al sincronizar H&P: {res.get('error')}")
+
+        st.markdown("---")
+        st.markdown("#### 🌍 Sincronización Automática GIS — Instalaciones Fijas (Neuquén + Nación)")
+        gis_meta = load_sync_meta("gis_facilities")
+        if gis_meta:
+            st.info(
+                f"**Última sync GIS:** `{gis_meta.get('last_sync', 'Nunca')}` | "
+                f"**Nuevas:** {gis_meta.get('inserted', 0)} | **Actualizadas:** {gis_meta.get('updated', 0)} | "
+                f"**Omitidas (duplicado/manual):** {gis_meta.get('skipped_dup', 0)} | **Total:** {gis_meta.get('total_facilities', 0)}"
+            )
+            srcs = gis_meta.get("sources") or {}
+            for s_key, s_info in srcs.items():
+                lbl_s = "Neuquén (GeoServer WFS)" if s_key == "wfs_neuquen" else "Nación (WFS Res. 319/93)"
+                if s_info.get("ok"):
+                    st.caption(f"✅ {lbl_s}: {s_info.get('fetched', 0)} instalaciones leídas")
+                else:
+                    st.caption(f"⚠️ {lbl_s}: {s_info.get('error', 'Sin respuesta')}")
+
+        cg1, cg2 = st.columns(2)
+        with cg1:
+            chk_sync_nqn = st.checkbox("Incluir Neuquén (GeoServer WFS)", value=True, key="adm_chk_gis_nqn")
+        with cg2:
+            chk_sync_nac = st.checkbox("Incluir Nación (Res. 319/93 · Cuenca NQN)", value=True, key="adm_chk_gis_nac")
+
+        cb_gis1, cb_gis2 = st.columns(2)
+        with cb_gis1:
+            if st.button("🔄 Sincronizar Instalaciones GIS (Neuquén + Nación)", type="primary", use_container_width=True, key="adm_btn_sync_gis"):
+                with st.spinner("Consultando servicios WFS oficiales (respetando registros manuales)..."):
+                    res_gis = sync_gis_facilities(sync_neuquen=chk_sync_nqn, sync_nacion=chk_sync_nac)
+                if res_gis.get("ok"):
+                    st.success(
+                        f"✅ Sync GIS finalizada: **{res_gis['inserted']} nuevas**, **{res_gis['updated']} actualizadas**, "
+                        f"**{res_gis['skipped_dup']} omitidas** (duplicados o aportes manuales protegidos)."
+                    )
+                    st.rerun()
+                else:
+                    st.warning("No se pudo conectar con ninguna fuente GIS en este momento. Revisá el estado por fuente arriba.")
+        with cb_gis2:
+            if st.button("🧹 Migrar y Reclasificar Instalaciones Fijas", use_container_width=True, key="adm_btn_migrate_fac"):
+                m_res = migrate_and_classify_fixed_facilities()
+                st.success(
+                    f"✅ Migración idempotente completada: **{m_res['migrated_from_equipment']} migradas desde equipos**, "
+                    f"**{m_res['reclassified']} reclasificadas / normalizadas**."
+                )
+                st.rerun()
 
         st.markdown("---")
         st.markdown("#### 🛰️ Futura Integración: Sullair Go")

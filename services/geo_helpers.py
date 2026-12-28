@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import html
 import math
+import unicodedata
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -115,10 +116,33 @@ EQUIPMENT_FAMILIES: Dict[str, Dict[str, Any]] = {
             '<line x1="7" y1="15.5" x2="11" y2="15.5" stroke="white" stroke-width="1.2"/>'
         ),
     },
+    "Almacén": {
+        "color": "#92400E",
+        "short": "ALM",
+        "alert_days": 0,
+        "svg_path": (
+            '<path d="M4.5 10.5 L12 6 L19.5 10.5 V18 H4.5 Z" '
+            'stroke="white" stroke-width="1.4" fill="none" stroke-linejoin="round"/>'
+            '<rect x="7.5" y="13" width="4" height="5" fill="none" stroke="white" stroke-width="1.2"/>'
+            '<rect x="12.5" y="14.5" width="4" height="3.5" fill="none" stroke="#FCD34D" stroke-width="1.2"/>'
+        ),
+    },
 }
 
 FAMILY_NAMES = list(EQUIPMENT_FAMILIES.keys())
 
+# Exclusivamente activos móviles (usado en la pestaña 'Equipo / Locación Móvil')
+MOBILE_FAMILY_NAMES: List[str] = [
+    "Perforador (RIG)",
+    "Set de Fractura",
+    "Equipo de Pulling",
+    "Coiled Tubing",
+    "Wireline",
+    "Workover",
+    "Equipo Sullair",
+]
+
+# Catálogo normalizado de subtipos de instalaciones fijas
 FIXED_FACILITY_TYPES: List[str] = [
     "PTC (Planta de Tratamiento de Crudo)",
     "PTG (Planta de Tratamiento de Gas)",
@@ -127,9 +151,63 @@ FIXED_FACILITY_TYPES: List[str] = [
     "Satélite / Batería",
     "Planta Compresora / Bombeo",
     "Planta de Inyección / Agua",
-    "Base Operativa (Cliente)",
+    "Almacén",
+    "Base Operativa / Logística",
+    "Gerencia / Oficinas",
+    "Refinería / Planta de Separación",
     "Otra Instalación Fija",
 ]
+
+
+def _strip_accents_lower(text: str) -> str:
+    s = unicodedata.normalize("NFKD", str(text or ""))
+    return "".join(ch for ch in s if not unicodedata.combining(ch)).lower().strip()
+
+
+def classify_fixed_facility_type(nombre: str, detalle: str = "", raw_tipo: str = "") -> str:
+    """
+    Clasifica de forma determinística e idempotente el subtipo de una instalación fija
+    evaluando raw_tipo + nombre + detalle (case-insensitive, ignorando tildes)
+    según el orden de prioridad definido para PetroMaps.
+    """
+    # Si ya coincide exactamente con un tipo canónico distinto de "Otra Instalación Fija", respetarlo
+    rt = str(raw_tipo or "").strip()
+    if rt in FIXED_FACILITY_TYPES and rt != "Otra Instalación Fija":
+        return rt
+
+    haystack = _strip_accents_lower(f"{rt} {nombre} {detalle}")
+
+    rules = [
+        (("almacen", "deposito"), "Almacén"),
+        (("cpf",), "CPF (Central Processing Facility)"),
+        (("epf",), "EPF (Early Production Facility)"),
+        (("ptc", "tratamiento de crudo"), "PTC (Planta de Tratamiento de Crudo)"),
+        (("ptg", "tratamiento de gas", "turbo expander"), "PTG (Planta de Tratamiento de Gas)"),
+        (("bateria", "bat ", "satelite"), "Satélite / Batería"),
+        (("compresor", "bombeo", "e.b.", "usp"), "Planta Compresora / Bombeo"),
+        (("inyeccion", "pias", "piad", "captacion", "agua"), "Planta de Inyección / Agua"),
+        (("base", "campamento", "logistica"), "Base Operativa / Logística"),
+        (("gerencia", "oficina", "edificio"), "Gerencia / Oficinas"),
+        (("refineria", "destileria", "separadora", "acondicionamiento"), "Refinería / Planta de Separación"),
+    ]
+    for keywords, target_type in rules:
+        if any(kw in haystack for kw in keywords):
+            return target_type
+    return "Otra Instalación Fija"
+
+
+def decimal_to_gms(lat: float, lon: float) -> str:
+    """Convierte coordenadas decimales (lat, lon) a formato GMS: DD°MM'SS.S\"S, DD°MM'SS.S\"W."""
+    def _conv(val: float, pos: str, neg: str) -> str:
+        hemi = pos if val >= 0 else neg
+        av = abs(float(val))
+        deg = int(av)
+        rem = (av - deg) * 60.0
+        mins = int(rem)
+        secs = (rem - mins) * 60.0
+        return f"{deg:02d}°{mins:02d}'{secs:04.1f}\"{hemi}"
+
+    return f"{_conv(lat, 'N', 'S')}, {_conv(lon, 'E', 'W')}"
 
 DEFAULT_NQN_COORDS = (-38.903778, -68.086028)
 DEFAULT_ANELO_COORDS = (-38.339444, -68.821639)
@@ -324,14 +402,17 @@ def build_pin_tooltip_html(
     updated_at: str = "",
     autor_avatar: str = "",
     autor_color: str = "",
+    subtipo_display: str = "",
 ) -> str:
-    """Tooltip compacto (hover) que incluye yacimiento, operadora, distancias NQN/Añelo y detalles clave."""
+    """Tooltip compacto (hover) que incluye yacimiento, operadora, subtipo real, decimal+GMS y distancias NQN/Añelo."""
     nqn, anelo = get_base_coords_from_list(sullair_bases)
     d_nqn = haversine_km(lat, lon, nqn[0], nqn[1])
     d_ane = haversine_km(lat, lon, anelo[0], anelo[1])
+    gms_str = decimal_to_gms(lat, lon)
 
     fam_color = EQUIPMENT_FAMILIES.get(familia, EQUIPMENT_FAMILIES["Perforador (RIG)"])["color"]
     badge = _format_estado_badge(estado, is_future)
+    tipo_label = subtipo_display.strip() if subtipo_display else familia
 
     lines = [
         f'<div style="font-family:system-ui,-apple-system,sans-serif;font-size:12px;line-height:1.38;min-width:230px;max-width:305px;width:100%;white-space:normal;word-wrap:break-word;overflow-wrap:break-word;box-sizing:border-box;color:#0F172A;">',
@@ -339,7 +420,7 @@ def build_pin_tooltip_html(
         f'    <strong style="font-size:13px;color:{fam_color};">{html.escape(title)}</strong>',
         f'    {badge}',
         f'  </div>',
-        f'  <div><b>Empresa:</b> {html.escape(empresa or "—")} · <span style="color:#475569;">{html.escape(familia)}</span></div>',
+        f'  <div><b>Empresa:</b> {html.escape(empresa or "—")} · <span style="color:#475569;">{html.escape(tipo_label)}</span></div>',
     ]
     if yacimiento or operadora:
         lines.append(
@@ -370,7 +451,10 @@ def build_pin_tooltip_html(
             )
     if detalles:
         lines.append(f'  <div style="margin-top:2px;color:#475569;"><b>Detalle:</b> {html.escape(detalles[:110])}</div>')
-    lines.append(f'  <div style="margin-top:4px;font-family:monospace;font-size:11px;color:#334155;">📍 {lat:.5f}, {lon:.5f}</div>')
+    lines.append(
+        f'  <div style="margin-top:4px;font-family:monospace;font-size:10.8px;color:#334155;">'
+        f'📍 {lat:.5f}, {lon:.5f}<br><span style="color:#64748B;">GMS: {html.escape(gms_str)}</span></div>'
+    )
     lines.append(
         f'  <div style="margin-top:4px;padding-top:4px;border-top:1px dashed #CBD5E1;font-size:11.5px;">'
         f'    <b>Dist. Base Neuquén:</b> {d_nqn} km &nbsp;|&nbsp; <b>Base Añelo:</b> {d_ane} km'
@@ -407,17 +491,20 @@ def build_pin_popup_html(
     updated_at: str = "",
     autor_avatar: str = "",
     autor_color: str = "",
+    subtipo_display: str = "",
 ) -> str:
-    """Popup completo (clic) con distancias Haversine, enlaces 'Cómo llegar' y botón de copiar link."""
+    """Popup completo (clic) con distancias Haversine, decimal+GMS, enlaces 'Cómo llegar' y botón de copiar link."""
     nqn, anelo = get_base_coords_from_list(sullair_bases)
     d_nqn = haversine_km(lat, lon, nqn[0], nqn[1])
     d_ane = haversine_km(lat, lon, anelo[0], anelo[1])
+    gms_str = decimal_to_gms(lat, lon)
 
     url_nqn = build_gmaps_directions_url(nqn[0], nqn[1], lat, lon)
     url_ane = build_gmaps_directions_url(anelo[0], anelo[1], lat, lon)
 
     fam_color = EQUIPMENT_FAMILIES.get(familia, EQUIPMENT_FAMILIES["Perforador (RIG)"])["color"]
     badge = _format_estado_badge(estado, is_future)
+    tipo_label = subtipo_display.strip() if subtipo_display else familia
 
     extras_html = ""
     if extras:
@@ -466,10 +553,10 @@ def build_pin_popup_html(
             {badge}
         </div>
         <div><b>Empresa:</b> {html.escape(empresa or "—")}</div>
-        <div><b>Tipo:</b> {html.escape(familia)}</div>
+        <div><b>Tipo:</b> {html.escape(tipo_label)}</div>
         <div><b>Yacimiento:</b> {html.escape(yacimiento or "Fuera de área / Sin datos")}</div>
         <div><b>Operadora:</b> {html.escape(operadora or "Sin datos")}</div>
-        <div style="margin-top:3px;font-family:monospace;font-size:11px;color:#334155;">📍 {lat:.6f}, {lon:.6f}</div>
+        <div style="margin-top:3px;font-family:monospace;font-size:10.8px;color:#334155;">📍 {lat:.6f}, {lon:.6f}<br><span style="color:#64748B;">GMS: {html.escape(gms_str)}</span></div>
         {extras_html}
         {detalles_html}
         <div style="margin-top:7px;padding:6px 8px;background:#F0FDF4;border:1px solid #BBF7D0;border-radius:8px;">
