@@ -1721,11 +1721,25 @@ else:
 # Mantener location/zoom_start estáticos en folium.Map para que streamlit-folium
 # no regenere ni parpadee el iframe en cada rerun; los saltos programáticos
 # (búsqueda, filtro o reset) se aplican vía center/zoom de st_folium.
+# prefer_canvas=True mejora fluidez y compatibilidad en Android TV y Miracast.
 mapa = folium.Map(
     location=CENTRO_DEFECTO,
     zoom_start=7,
     tiles=None,
     max_zoom=20,
+    prefer_canvas=True,
+)
+
+# CSS global dentro de Leaflet: evitar desborde en tooltips y mejorar compatibilidad TV/Miracast
+mapa.get_root().header.add_child(
+    folium.Element(
+        "<style>"
+        ".leaflet-tooltip { white-space: normal !important; max-width: 335px !important; "
+        "word-wrap: break-word !important; overflow-wrap: break-word !important; "
+        "padding: 8px 10px !important; border-radius: 10px !important; box-shadow: 0 8px 22px rgba(15,23,42,0.18) !important; }"
+        ".leaflet-popup-content { margin: 10px 12px !important; }"
+        "</style>"
+    )
 )
 
 folium.TileLayer(
@@ -1769,6 +1783,8 @@ if flt_familias:
 _eff_show_bases = show_sullair_bases and bool(_fam_toggles.get("Base / Logística", True))
 _eff_show_facs = show_fixed_facilities and bool(_fam_toggles.get("Planta / Instalación Fija", True))
 
+_pres_mode = bool(st.session_state.get("pm_presentation_mode", False))
+
 add_fleet_and_bases_layers_to_map(
     mapa=mapa,
     sullair_bases=puntos_fijos,
@@ -1784,7 +1800,7 @@ add_fleet_and_bases_layers_to_map(
     filter_yacimientos=flt_yacimientos or None,
     fixed_facilities=fixed_facilities_all,
     show_fixed_facilities=_eff_show_facs,
-    layer_control_collapsed=True,
+    layer_control_collapsed=(not _pres_mode),
 )
 
 if st.session_state.punto_buscado:
@@ -1822,6 +1838,62 @@ _logo_img_tag = (
     else '<span style="font-size:1.75rem;">🛢️</span>'
 )
 
+_html_export_bytes = mapa.get_root().render().encode("utf-8")
+
+if _pres_mode:
+    st.markdown(
+        """
+        <style>
+        section[data-testid="stSidebar"],
+        [data-testid="collapsedControl"],
+        [data-testid="stSidebarCollapsedControl"],
+        [data-testid="stExpandSidebarButton"] {
+            display: none !important;
+        }
+        .block-container {
+            padding-top: 0.65rem !important;
+            padding-left: 1rem !important;
+            padding-right: 1rem !important;
+            padding-bottom: 0.65rem !important;
+            max-width: 100% !important;
+        }
+        </style>
+        """,
+        unsafe_allow_html=True,
+    )
+    cp1, cp2, cp3 = st.columns([3.2, 1.3, 1.1])
+    with cp1:
+        st.markdown(
+            f"""
+            <div style="display:flex;align-items:center;gap:10px;padding:4px 0;">
+                {_logo_img_tag}
+                <div>
+                    <div style="font-size:1.05rem;font-weight:800;line-height:1.1;">PetroMaps · Modo Presentación</div>
+                    <div style="font-size:0.78rem;opacity:0.78;">Cuenca Neuquina · {len(equipment_all)} equipos · {len(fixed_facilities_all)} plantas fijas</div>
+                </div>
+            </div>
+            """,
+            unsafe_allow_html=True,
+        )
+    with cp2:
+        st.download_button(
+            "🌐 Descargar HTML",
+            data=_html_export_bytes,
+            file_name="petromaps_interactivo_sullair.html",
+            mime="text/html",
+            use_container_width=True,
+            key="pres_dl_html",
+        )
+    with cp3:
+        if st.button("✕ Salir", type="primary", use_container_width=True, key="btn_exit_pres"):
+            st.session_state["pm_presentation_mode"] = False
+            st.rerun()
+
+    render_interactive_family_bar()
+    # Render directo vía HTML Canvas (sin puente st_folium) para máxima compatibilidad en Android TV y Miracast
+    components.html(_html_export_bytes.decode("utf-8"), height=740, scrolling=False)
+    st.stop()
+
 st.markdown(
     f"""
     <div class="pm-header">
@@ -1849,13 +1921,29 @@ _nav_options = [
 if st.session_state.usuario == "admin":
     _nav_options.append("⚙️ Administración de Flotas")
 
-_active_view = st.radio(
-    "Vista PetroMaps:",
-    options=_nav_options,
-    horizontal=True,
-    label_visibility="collapsed",
-    key="pm_main_view_radio",
-)
+_col_nav, _col_pres_btn, _col_html_btn = st.columns([3.4, 1.15, 1.15])
+with _col_nav:
+    _active_view = st.radio(
+        "Vista PetroMaps:",
+        options=_nav_options,
+        horizontal=True,
+        label_visibility="collapsed",
+        key="pm_main_view_radio",
+    )
+with _col_pres_btn:
+    if st.button("🖥️ Presentación", use_container_width=True, key="btn_enter_pres", help="Vista limpia a pantalla completa para TV / Proyector"):
+        st.session_state["pm_presentation_mode"] = True
+        st.rerun()
+with _col_html_btn:
+    st.download_button(
+        "🌐 Bajar HTML",
+        data=_html_export_bytes,
+        file_name="petromaps_interactivo_sullair.html",
+        mime="text/html",
+        use_container_width=True,
+        key="top_dl_html",
+        help="Descargar mapa interactivo autocontenido con capas offline",
+    )
 
 if _active_view == "🤝 Aportar al Mapa":
     render_collaborative_tab(
@@ -2201,9 +2289,7 @@ pdf_reporte_bytes = generar_reporte_mapa_pdf(
     filas_detalle=filas_export,
 )
 
-# Generar mapa HTML autocontenido con LayerControl abierto para descarga offline
-_html_export_bytes = mapa.get_root().render().encode("utf-8")
-
+# Reutilizar el HTML autocontenido ya renderizado arriba (con LayerControl y tooltips)
 c_dl1, c_dl2, c_dl3, c_dl4 = st.columns(4)
 with c_dl1:
     st.download_button(

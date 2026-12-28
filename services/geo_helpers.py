@@ -334,8 +334,8 @@ def build_pin_tooltip_html(
     badge = _format_estado_badge(estado, is_future)
 
     lines = [
-        f'<div style="font-family:system-ui,-apple-system,sans-serif;font-size:12px;line-height:1.38;min-width:220px;max-width:295px;color:#0F172A;">',
-        f'  <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;border-bottom:2px solid {fam_color};padding-bottom:4px;margin-bottom:5px;">',
+        f'<div style="font-family:system-ui,-apple-system,sans-serif;font-size:12px;line-height:1.38;min-width:230px;max-width:305px;width:100%;white-space:normal;word-wrap:break-word;overflow-wrap:break-word;box-sizing:border-box;color:#0F172A;">',
+        f'  <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;flex-wrap:wrap;border-bottom:2px solid {fam_color};padding-bottom:4px;margin-bottom:5px;">',
         f'    <strong style="font-size:13px;color:{fam_color};">{html.escape(title)}</strong>',
         f'    {badge}',
         f'  </div>',
