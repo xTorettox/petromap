@@ -2,10 +2,12 @@
 PetroMaps — Sincronización Automática GIS de Instalaciones Fijas (Cuenca Neuquina).
 Fuentes oficiales:
   1. Subsecretaría de Hidrocarburos de Neuquén (GeoServer WFS: Hidrocarburos:Instalaciones)
-  2. Secretaría de Energía de la Nación (WFS Res. 319/93, filtrado espacialmente a Cuenca Neuquina)
+  2. Secretaría de Energía de la Nación — API CKAN oficial (`datos.gob.ar` / `datos.energia.gob.ar`)
+     Dataset: "Instalaciones de hidrocarburos - Instalaciones Res. 319/1993 (P. Característicos)"
+     (con fallback opcional a WFS `sig.energia.gob.ar/wfsenergia` e importación manual CSV/ZIP-SHP).
 
 Reglas críticas:
-  - Prioridad: manual > wfs_neuquen > wfs_nacion.
+  - Prioridad: manual > wfs_neuquen > ckan_nacion (> wfs_nacion).
   - NUNCA sobrescribe ni elimina registros con fuente_datos == 'manual'.
   - Deduplicación espacial (< 150 m Haversine) + por external_id para idempotencia total.
   - Ejecución aislada con timeout por fuente: si una falla, la otra sincroniza sin romper la app.
@@ -15,8 +17,11 @@ from __future__ import annotations
 
 import csv
 import io
+import json
 import re
+import tempfile
 import xml.etree.ElementTree as ET
+import zipfile
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -41,12 +46,36 @@ WFS_NEUQUEN_URL = "https://hidrocarburos.energianeuquen.gob.ar/geoserver/wfs"
 WMS_NEUQUEN_URL = "https://hidrocarburos.energianeuquen.gob.ar/geoserver/wms"
 WFS_NACION_URL = "https://sig.energia.gob.ar/wfsenergia"
 
+CKAN_SEARCH_URLS = [
+    ("https://datos.gob.ar/api/3/action/package_search", "Instalaciones Res 319 Caracteristicos"),
+    ("https://datos.energia.gob.ar/api/3/action/package_search", "instalaciones 319"),
+]
+
+# Capas oficiales verificadas en GetCapabilities de GeoServer Neuquén (WMS livianas, apagadas por defecto)
+WMS_NEUQUEN_LAYERS: List[Dict[str, str]] = [
+    {"key": "wms_ductos", "label": "Ductos Principales", "layer": "Hidrocarburos:Ductos"},
+    {"key": "wms_lineas", "label": "Líneas de Conducción", "layer": "Hidrocarburos:Lineas_de_conduccion"},
+    {"key": "wms_locaciones", "label": "Locaciones", "layer": "Hidrocarburos:Locaciones"},
+    {"key": "wms_pozos", "label": "Pozos", "layer": "Hidrocarburos:Pozos"},
+    {"key": "wms_pozos_vm", "label": "Pozos Vaca Muerta", "layer": "Hidrocarburos:Pozos_VM"},
+    {"key": "wms_concesiones", "label": "Concesiones (WMS)", "layer": "Hidrocarburos:Concesiones"},
+    {"key": "wms_areas", "label": "Áreas Hidrocarburíferas (WMS)", "layer": "Hidrocarburos:Areas"},
+]
+
 # Bounding box obligatorio para Cuenca Neuquina (Neuquén, Río Negro, La Pampa, sur de Mendoza)
 CUENCA_NQN_LAT_MIN, CUENCA_NQN_LAT_MAX = -40.5, -36.0
 CUENCA_NQN_LON_MIN, CUENCA_NQN_LON_MAX = -71.0, -67.0
 
-SOURCE_PRIORITY = {"manual": 3, "wfs_neuquen": 2, "wfs_nacion": 1}
+SOURCE_PRIORITY = {"manual": 3, "wfs_neuquen": 2, "ckan_nacion": 1, "wfs_nacion": 1}
 DEDUP_RADIUS_KM = 0.15  # 150 metros
+
+# Puntos menores de ductos en Res. 319/93 que no constituyen instalaciones de superficie relevantes
+_NACION_SKIP_TOKENS = (
+    "valvula", "cruce", "empalme", "mojon", "cartel", "poste", "trampa",
+    "camara", "derivacion", "brida", "codo", "junta", "proteccion catodica",
+    "rectificador", "venteo", "antorcha", "quema", "interconexion", "punto de medicion",
+    "puente", "alcantarilla", "camino", "ruta", "alambrado", "tranquera",
+)
 
 
 def _now_iso() -> str:
@@ -58,6 +87,11 @@ def _in_cuenca_neuquina(lat: float, lon: float) -> bool:
 
 
 def _extract_point_lat_lon(geom: Any, props: Dict[str, Any]) -> Optional[Tuple[float, float]]:
+    if isinstance(geom, str) and geom.strip().startswith("{"):
+        try:
+            geom = json.loads(geom)
+        except Exception:
+            geom = None
     if isinstance(geom, dict):
         coords = geom.get("coordinates")
         gtype = str(geom.get("type") or "")
@@ -100,9 +134,79 @@ def _names_similar(a: str, b: str) -> bool:
     return len(ta & tb) >= 1
 
 
+def _parse_nacion_csv_text(csv_text: str, source_tag: str = "ckan_nacion") -> List[Dict[str, Any]]:
+    """Parsea el CSV oficial de Res. 319/93 (P. Característicos) filtrando Cuenca Neuquina e instalaciones reales."""
+    items: List[Dict[str, Any]] = []
+    try:
+        csv.field_size_limit(10_000_000)
+    except Exception:
+        pass
+    # Normalizar \r sueltos que suelen romper csv.DictReader en archivos de Nación
+    cleaned_text = csv_text.replace("\r\n", "\n").replace("\r", " ")
+    reader = csv.DictReader(io.StringIO(cleaned_text, newline=""))
+    idx = 0
+    while True:
+        try:
+            row = next(reader)
+        except StopIteration:
+            break
+        except csv.Error:
+            continue
+        idx += 1
+        if not isinstance(row, dict):
+            continue
+        pt = _extract_point_lat_lon(row.get("geojson"), row)
+        if not pt:
+            continue
+        lat, lon = pt
+        if not _in_cuenca_neuquina(lat, lon):
+            continue
+
+        cuenca = _strip_accents_lower(str(row.get("cuenca") or row.get("CUENCA") or ""))
+        if cuenca and "neuqu" not in cuenca:
+            continue
+
+        raw_tipo = str(row.get("tipo") or row.get("TIPO") or row.get("tipo_instalacion") or "").strip()
+        desc = str(row.get("descpc") or row.get("descripcion") or row.get("DESCRIPCION") or "").strip()
+        npc = str(row.get("npc") or row.get("nombre") or row.get("NOMBRE") or "").strip()
+        empresa = str(row.get("empresa_informante") or row.get("operador") or row.get("OPERADOR") or row.get("empresa") or "").strip()
+        area = str(row.get("yacimiento") or row.get("YACIMIENTO") or row.get("area") or row.get("AREA") or "").strip()
+
+        # Descartar puntos menores de traza (válvulas, mojones, cruces, postes, etc.)
+        check_skip = _strip_accents_lower(f"{raw_tipo} {desc} {npc}")
+        if any(tok in check_skip for tok in _NACION_SKIP_TOKENS):
+            continue
+
+        nombre = npc or desc or raw_tipo
+        if not nombre:
+            continue
+        # Si el tipo es solo genérico/vacío y no clasifica a ninguna instalación conocida, omitir ruido
+        classified = classify_fixed_facility_type(nombre, desc, raw_tipo)
+        if classified == "Otra Instalación Fija" and "planta" not in check_skip and "tanque" not in check_skip and "estacion" not in check_skip:
+            continue
+
+        ext_raw = str(row.get("id") or row.get("ID") or f"{npc}_{lat:.4f}_{lon:.4f}_{idx}").strip()
+        det_parts = [p for p in [raw_tipo, desc if desc.lower() != nombre.lower() else "", "Res. 319/93 Nación"] if p]
+        items.append(
+            {
+                "external_id": f"nac:{_slugify(ext_raw)[:48]}",
+                "nombre": nombre[:120],
+                "raw_tipo": raw_tipo,
+                "empresa": empresa,
+                "operadora": empresa,
+                "yacimiento": area,
+                "lat": lat,
+                "lon": lon,
+                "detalles": " · ".join(det_parts)[:300],
+                "fuente_datos": source_tag,
+            }
+        )
+    return items
+
+
 def fetch_wfs_neuquen(timeout: int = 20) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
     """Descarga instalaciones oficiales desde GeoServer WFS de Neuquén (JSON con fallback CSV)."""
-    headers = {"User-Agent": "PetroMaps-SullApps-GISSync/1.0"}
+    headers = {"User-Agent": "PetroMaps-SullApps-GISSync/2.0"}
     params_json = {
         "service": "WFS",
         "version": "2.0.0",
@@ -152,7 +256,6 @@ def fetch_wfs_neuquen(timeout: int = 20) -> Tuple[List[Dict[str, Any]], Dict[str
                 }
             )
     except Exception:
-        # Fallback automático a CSV
         mode_used = "csv"
         params_csv = dict(params_json, outputFormat="csv")
         resp = requests.get(WFS_NEUQUEN_URL, params=params_csv, headers=headers, timeout=timeout)
@@ -191,117 +294,60 @@ def fetch_wfs_neuquen(timeout: int = 20) -> Tuple[List[Dict[str, Any]], Dict[str
     return raw_items, {"ok": True, "fetched": len(raw_items), "format": mode_used, "error": ""}
 
 
-def fetch_wfs_nacion(timeout: int = 16) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
+def fetch_ckan_nacion(timeout: int = 30) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
     """
-    Consulta GetCapabilities en Secretaría de Energía de la Nación (Res. 319/93),
-    ubica la capa de instalaciones de superficie y descarga features dentro de la Cuenca Neuquina.
+    Fuente primaria de Nación: consulta la API CKAN oficial (`datos.gob.ar` con fallback
+    `datos.energia.gob.ar`), ubica el recurso CSV más reciente de Res. 319/93 (P. Característicos)
+    y filtra instalaciones de superficie dentro de la Cuenca Neuquina.
     """
-    headers = {"User-Agent": "PetroMaps-SullApps-GISSync/1.0"}
-    cap_resp = requests.get(
-        WFS_NACION_URL,
-        params={"service": "WFS", "version": "1.1.0", "request": "GetCapabilities"},
-        headers=headers,
-        timeout=timeout,
-    )
-    cap_resp.raise_for_status()
-    root = ET.fromstring(cap_resp.content)
-    layer_names = [e.text.strip() for e in root.iter() if e.tag.endswith("Name") and e.text]
+    headers = {"User-Agent": "PetroMaps-SullApps-GISSync/2.0"}
+    csv_url = ""
+    pkg_title = ""
+    last_err = ""
 
-    # Priorizar capas de instalaciones / plantas / baterías / 319
-    target_layer = ""
-    for kw in ("instalaciones", "planta", "bateria", "319", "superficie"):
-        for ln in layer_names:
-            if kw in ln.lower():
-                target_layer = ln
+    for api_url, query in CKAN_SEARCH_URLS:
+        try:
+            r = requests.get(api_url, params={"q": query, "rows": 5}, headers=headers, timeout=15)
+            r.raise_for_status()
+            pkgs = (r.json().get("result") or {}).get("results") or []
+            for p in pkgs:
+                title = str(p.get("title") or "")
+                if "319" in title or "caracter" in title.lower() or "instalaciones" in title.lower():
+                    for res in p.get("resources") or []:
+                        fmt = str(res.get("format") or "").upper()
+                        url = str(res.get("url") or "").strip()
+                        if url and (fmt == "CSV" or url.lower().endswith(".csv")):
+                            csv_url = url
+                            pkg_title = title
+                            break
+                if csv_url:
+                    break
+            if csv_url:
                 break
-        if target_layer:
-            break
+        except Exception as exc:
+            last_err = str(exc)
 
-    if not target_layer:
-        return [], {"ok": False, "fetched": 0, "error": "No se detectó capa de instalaciones en GetCapabilities de Nación."}
+    if not csv_url:
+        return [], {"ok": False, "fetched": 0, "error": f"No se ubicó recurso CSV en CKAN ({last_err or 'sin resultados'})."}
 
-    resp = requests.get(
-        WFS_NACION_URL,
-        params={
-            "service": "WFS",
-            "version": "1.1.0",
-            "request": "GetFeature",
-            "typeName": target_layer,
-            "outputFormat": "application/json",
-            "srsName": "EPSG:4326",
-        },
-        headers=headers,
-        timeout=timeout,
-    )
+    resp = requests.get(csv_url, headers=headers, timeout=timeout)
     resp.raise_for_status()
-    data = resp.json()
-    raw_items: List[Dict[str, Any]] = []
-    for idx, feat in enumerate(data.get("features") or []):
-        props = feat.get("properties") or {}
-        pt = _extract_point_lat_lon(feat.get("geometry"), props)
-        if not pt:
-            continue
-        lat, lon = pt
-        if not _in_cuenca_neuquina(lat, lon):
-            continue
-        cuenca = _strip_accents_lower(str(props.get("cuenca") or props.get("CUENCA") or ""))
-        if cuenca and "neuqu" not in cuenca:
-            continue
-
-        nombre = str(props.get("nombre") or props.get("NOMBRE") or props.get("instalacion") or props.get("INSTALACION") or "").strip()
-        if not nombre:
-            continue
-        raw_tipo = str(props.get("tipo") or props.get("TIPO") or props.get("tipo_instalacion") or "").strip()
-        operador = str(props.get("operador") or props.get("OPERADOR") or props.get("empresa") or props.get("EMPRESA") or "").strip()
-        area = str(props.get("yacimiento") or props.get("YACIMIENTO") or props.get("area") or props.get("AREA") or "").strip()
-        ext_id = str(props.get("id") or props.get("ID") or feat.get("id") or f"nac_{idx}").strip()
-
-        raw_items.append(
-            {
-                "external_id": f"nac:{ext_id}",
-                "nombre": nombre,
-                "raw_tipo": raw_tipo,
-                "empresa": operador,
-                "operadora": operador,
-                "yacimiento": area,
-                "lat": lat,
-                "lon": lon,
-                "detalles": f"{raw_tipo} (Res. 319/93 Nación)".strip()[:300],
-                "fuente_datos": "wfs_nacion",
-            }
-        )
-
-    return raw_items, {"ok": True, "fetched": len(raw_items), "layer": target_layer, "error": ""}
+    csv_text = resp.content.decode("utf-8-sig", errors="replace")
+    items = _parse_nacion_csv_text(csv_text, source_tag="ckan_nacion")
+    return items, {
+        "ok": True,
+        "fetched": len(items),
+        "dataset": pkg_title,
+        "resource_url": csv_url,
+        "error": "",
+    }
 
 
-def sync_gis_facilities(sync_neuquen: bool = True, sync_nacion: bool = True) -> Dict[str, Any]:
-    """
-    Ejecuta la sincronización resiliente de instalaciones fijas desde Neuquén y Nación:
-    - Respeta prioridad manual > wfs_neuquen > wfs_nacion.
-    - Nunca pisa registros manuales.
-    - Deduplica por external_id y espacialmente (< 150 m Haversine).
-    - Persiste en lote en JSON local + Supabase REST.
-    """
-    now_iso = _now_iso()
-    sources_report: Dict[str, Any] = {}
-    incoming: List[Dict[str, Any]] = []
-
-    if sync_neuquen:
-        try:
-            items_nqn, rep_nqn = fetch_wfs_neuquen(timeout=20)
-            incoming.extend(items_nqn)
-            sources_report["wfs_neuquen"] = rep_nqn
-        except Exception as exc:
-            sources_report["wfs_neuquen"] = {"ok": False, "fetched": 0, "error": str(exc)}
-
-    if sync_nacion:
-        try:
-            items_nac, rep_nac = fetch_wfs_nacion(timeout=16)
-            incoming.extend(items_nac)
-            sources_report["wfs_nacion"] = rep_nac
-        except Exception as exc:
-            sources_report["wfs_nacion"] = {"ok": False, "fetched": 0, "error": str(exc)}
-
+def _merge_and_persist_facilities(
+    incoming: List[Dict[str, Any]],
+    sources_report: Dict[str, Any],
+    now_iso: str,
+) -> Dict[str, Any]:
     existing_list = load_fixed_facilities()
     by_id: Dict[str, Dict[str, Any]] = {str(f.get("id")): f for f in existing_list if f.get("id")}
     by_ext_id: Dict[str, str] = {
@@ -326,7 +372,7 @@ def sync_gis_facilities(sync_neuquen: bool = True, sync_nacion: bool = True) -> 
         tipo_norm = classify_fixed_facility_type(nombre, item.get("detalles", ""), item.get("raw_tipo", ""))
         gms_str = decimal_to_gms(lat, lon)
 
-        # 1. ¿Ya existe por external_id?
+        # 1. Mismo external_id
         if ext_id in by_ext_id:
             fid = by_ext_id[ext_id]
             cur = by_id.get(fid)
@@ -354,7 +400,7 @@ def sync_gis_facilities(sync_neuquen: bool = True, sync_nacion: bool = True) -> 
                 updated += 1
                 continue
 
-        # 2. Deduplicación espacial (< 150 m) contra todos los registros existentes (manuales o de mayor/igual prioridad)
+        # 2. Deduplicación espacial (< 150 m) respetando prioridad manual > wfs_neuquen > ckan_nacion
         is_dup = False
         for cur in by_id.values():
             if cur.get("lat") is None or cur.get("lon") is None:
@@ -390,7 +436,7 @@ def sync_gis_facilities(sync_neuquen: bool = True, sync_nacion: bool = True) -> 
             "fuente_datos": src,
             "external_id": ext_id,
             "ultima_sincronizacion": now_iso,
-            "autor": "GIS Neuquén (WFS)" if src == "wfs_neuquen" else "GIS Nación (Res. 319/93)",
+            "autor": "GIS Neuquén (WFS)" if src == "wfs_neuquen" else "GIS Nación (CKAN Res. 319/93)",
             "autor_avatar": "",
             "autor_color": "#0F766E" if src == "wfs_neuquen" else "#1D4ED8",
             "updated_at": now_iso,
@@ -400,7 +446,6 @@ def sync_gis_facilities(sync_neuquen: bool = True, sync_nacion: bool = True) -> 
         dirty_records.append(rec)
         inserted += 1
 
-    # Guardar todo en disco local + batch upsert en Supabase (chunks de 100)
     final_list = sorted(by_id.values(), key=lambda x: (str(x.get("tipo", "")).lower(), str(x.get("nombre", "")).lower()))
     _write_local_json(_FILE_FIXED_FACILITIES, final_list)
 
@@ -436,3 +481,98 @@ def sync_gis_facilities(sync_neuquen: bool = True, sync_nacion: bool = True) -> 
     }
     save_sync_meta(summary, key="gis_facilities")
     return summary
+
+
+def sync_gis_facilities(sync_neuquen: bool = True, sync_nacion: bool = True) -> Dict[str, Any]:
+    """Ejecuta sincronización resiliente desde Neuquén (WFS) y Nación (CKAN datos.gob.ar)."""
+    now_iso = _now_iso()
+    sources_report: Dict[str, Any] = {}
+    incoming: List[Dict[str, Any]] = []
+
+    if sync_neuquen:
+        try:
+            items_nqn, rep_nqn = fetch_wfs_neuquen(timeout=20)
+            incoming.extend(items_nqn)
+            sources_report["wfs_neuquen"] = rep_nqn
+        except Exception as exc:
+            sources_report["wfs_neuquen"] = {"ok": False, "fetched": 0, "error": str(exc)}
+
+    if sync_nacion:
+        try:
+            items_nac, rep_nac = fetch_ckan_nacion(timeout=90)
+            incoming.extend(items_nac)
+            sources_report["ckan_nacion"] = rep_nac
+        except Exception as exc:
+            sources_report["ckan_nacion"] = {"ok": False, "fetched": 0, "error": str(exc)}
+
+    return _merge_and_persist_facilities(incoming, sources_report, now_iso)
+
+
+def import_nacion_facilities_from_file(file_bytes: bytes, filename: str) -> Dict[str, Any]:
+    """Permite subir manualmente el CSV o ZIP-SHP de Nación (Res. 319/93) desde el Panel Admin si el portal estuviera caído."""
+    now_iso = _now_iso()
+    ext = (filename or "").lower().rsplit(".", 1)[-1]
+    items: List[Dict[str, Any]] = []
+
+    try:
+        if ext == "zip":
+            import geopandas as gpd
+
+            with tempfile.TemporaryDirectory() as tmpdir:
+                with zipfile.ZipFile(io.BytesIO(file_bytes)) as zf:
+                    zf.extractall(tmpdir)
+                shp_path = ""
+                for root_d, _, files in __import__("os").walk(tmpdir):
+                    for fn in files:
+                        if fn.lower().endswith(".shp"):
+                            shp_path = __import__("os").path.join(root_d, fn)
+                            break
+                if not shp_path:
+                    return {"ok": False, "error": "El ZIP no contiene un archivo .shp válido."}
+                gdf = gpd.read_file(shp_path)
+                if gdf.crs and gdf.crs.to_epsg() != 4326:
+                    gdf = gdf.to_crs(epsg=4326)
+                for idx, row in gdf.iterrows():
+                    geom = row.geometry
+                    if geom is None or geom.is_empty:
+                        continue
+                    pt_g = geom.centroid if geom.geom_type != "Point" else geom
+                    lat, lon = float(pt_g.y), float(pt_g.x)
+                    if not _in_cuenca_neuquina(lat, lon):
+                        continue
+                    props = row.to_dict()
+                    raw_tipo = str(props.get("tipo") or props.get("TIPO") or "").strip()
+                    desc = str(props.get("descpc") or props.get("DESCPC") or "").strip()
+                    npc = str(props.get("npc") or props.get("NPC") or props.get("nombre") or "").strip()
+                    emp = str(props.get("empresa_in") or props.get("empresa_informante") or props.get("OPERADOR") or "").strip()
+                    check_skip = _strip_accents_lower(f"{raw_tipo} {desc} {npc}")
+                    if any(tok in check_skip for tok in _NACION_SKIP_TOKENS):
+                        continue
+                    nombre = npc or desc or raw_tipo
+                    if not nombre:
+                        continue
+                    items.append(
+                        {
+                            "external_id": f"nac_shp:{_slugify(nombre)}_{idx}",
+                            "nombre": nombre[:120],
+                            "raw_tipo": raw_tipo,
+                            "empresa": emp,
+                            "operadora": emp,
+                            "yacimiento": "",
+                            "lat": lat,
+                            "lon": lon,
+                            "detalles": f"{raw_tipo} · {desc} · Res. 319/93 (Manual)".strip()[:300],
+                            "fuente_datos": "ckan_nacion",
+                        }
+                    )
+        else:
+            csv_text = file_bytes.decode("utf-8-sig", errors="replace")
+            items = _parse_nacion_csv_text(csv_text, source_tag="ckan_nacion")
+    except Exception as exc:
+        return {"ok": False, "error": f"Error leyendo archivo de Nación: {exc}"}
+
+    return _merge_and_persist_facilities(
+        items,
+        {"ckan_nacion": {"ok": True, "fetched": len(items), "dataset": f"Carga manual ({filename})", "error": ""}},
+        now_iso,
+    )

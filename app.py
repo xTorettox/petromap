@@ -47,13 +47,16 @@ from sullapps_ui import (
 
 from services.fleet_store import load_equipment, load_fixed_facilities, load_sync_meta, migrate_and_classify_fixed_facilities
 from services.hp_kml_sync import sync_hp_kml_to_store
-from services.geo_helpers import FAMILY_NAMES, MOBILE_FAMILY_NAMES, compute_staleness_alerts
+from services.geo_helpers import FAMILY_NAMES, FIXED_FACILITY_TYPES, MOBILE_FAMILY_NAMES, compute_staleness_alerts
+from services.gis_facilities_sync import WMS_NEUQUEN_LAYERS
 from services.fleet_ui import (
     add_fleet_and_bases_layers_to_map,
+    filter_fleet_and_facilities,
     find_pin_by_coords,
     render_admin_fleet_tab,
     render_alerts_tab,
     render_collaborative_tab,
+    render_header_summary_popovers,
     render_icon_legend_strip,
     render_interactive_family_bar,
     render_selected_pin_panel,
@@ -1432,37 +1435,63 @@ with st.sidebar:
     fixed_facilities_all = load_fixed_facilities()
     alerts_live = compute_staleness_alerts(equipment_all)
 
-    with st.expander("🚜 Capas de Flotas y Bases Sullair", expanded=True):
+    with st.expander("🧭 Filtros de Flota e Infraestructura", expanded=True):
         show_sullair_bases = st.toggle("🏢 Bases Sullair Argentina", value=True, key="tog_sullair_bases")
-        show_fixed_facilities = st.toggle("🏭 Plantas Fijas (PTC/PTG/CPF/EPF/Satélite)", value=True, key="tog_fixed_facilities")
+        show_fixed_facilities = st.toggle("🏭 Infraestructura Fija (Plantas)", value=True, key="tog_fixed_facilities")
         show_warehouses = st.toggle("📦 Almacenes", value=True, key="tog_warehouses")
         show_future_new = st.toggle("📌 Próximas Locaciones (NEW)", value=True, key="tog_future_new")
-        show_wms_ductos = st.toggle("🛢️ Ductos Troncales Neuquén (WMS)", value=False, key="tog_wms_ductos")
         show_inactive_base = st.toggle("🏠 Mostrar En Base / Inactivos", value=False, key="tog_show_inactive")
 
-        all_emp_opts = sorted({str(e.get("empresa") or "").strip() for e in equipment_all if e.get("empresa")})
-        all_yac_opts = sorted({str(e.get("yacimiento") or "").strip() for e in equipment_all if e.get("yacimiento")})
+        # Universo completo de operadoras/empresas (equipos móviles + plantas fijas)
+        all_emp_set = set()
+        for e in equipment_all:
+            if e.get("empresa"):
+                all_emp_set.add(str(e["empresa"]).strip())
+            if e.get("operadora"):
+                all_emp_set.add(str(e["operadora"]).strip())
+        for f in fixed_facilities_all:
+            if f.get("empresa"):
+                all_emp_set.add(str(f["empresa"]).strip())
+            if f.get("operadora"):
+                all_emp_set.add(str(f["operadora"]).strip())
+        all_emp_opts = sorted(x for x in all_emp_set if x)
 
         flt_empresas = st.multiselect(
-            "Filtrar por Empresa:",
+            "Operadora / Empresa:",
             options=all_emp_opts,
             default=[],
-            placeholder="Todas las empresas",
+            placeholder="Todas las operadoras y empresas",
             key="flt_fleet_empresas",
         )
-        flt_familias = st.multiselect(
-            "Filtrar por Familia de Equipo Móvil:",
-            options=MOBILE_FAMILY_NAMES,
-            default=[],
-            placeholder="Todas las familias móviles",
-            key="flt_fleet_familias",
-        )
+
+        # Yacimientos acotados dinámicamente si hay operadoras seleccionadas
+        op_sel_low = {x.lower() for x in flt_empresas}
+        all_yac_set = set()
+        for rec_y in list(equipment_all) + list(fixed_facilities_all):
+            yac_v = str(rec_y.get("yacimiento") or "").strip()
+            if not yac_v:
+                continue
+            if op_sel_low:
+                e_low = str(rec_y.get("empresa") or "").strip().lower()
+                o_low = str(rec_y.get("operadora") or "").strip().lower()
+                if e_low not in op_sel_low and o_low not in op_sel_low:
+                    continue
+            all_yac_set.add(yac_v)
+        all_yac_opts = sorted(all_yac_set)
+
         flt_yacimientos = st.multiselect(
-            "Filtrar por Yacimiento (Equipos):",
+            "Yacimiento / Área:",
             options=all_yac_opts,
             default=[],
             placeholder="Todos los yacimientos",
             key="flt_fleet_yacs",
+        )
+        flt_familias = st.multiselect(
+            "Familia de Equipo Móvil:",
+            options=MOBILE_FAMILY_NAMES,
+            default=[],
+            placeholder="Todas las familias móviles",
+            key="flt_fleet_familias",
         )
 
         if st.button("🔄 Sincronizar H&P", use_container_width=True, key="btn_sb_sync_hp"):
@@ -1477,6 +1506,34 @@ with st.sidebar:
         _hp_meta_disp = load_sync_meta("hp_kml") or _hp_startup_meta
         if _hp_meta_disp and _hp_meta_disp.get("last_sync"):
             st.caption(f"🤖 Sync H&P: `{str(_hp_meta_disp.get('last_sync'))[:16].replace('T', ' ')}` UTC")
+
+    # Control granular por subtipo de Planta / Instalación Fija
+    if "pm_fixed_subtypes_sel" not in st.session_state:
+        st.session_state["pm_fixed_subtypes_sel"] = list(FIXED_FACILITY_TYPES)
+    with st.expander("🏭 Subtipos de Infraestructura Fija", expanded=False):
+        cs1, cs2 = st.columns(2)
+        with cs1:
+            if st.button("Seleccionar todo", key="btn_sub_all", use_container_width=True):
+                st.session_state["pm_fixed_subtypes_sel"] = list(FIXED_FACILITY_TYPES)
+                st.rerun()
+        with cs2:
+            if st.button("Limpiar", key="btn_sub_none", use_container_width=True):
+                st.session_state["pm_fixed_subtypes_sel"] = []
+                st.rerun()
+        flt_fixed_subtypes = st.multiselect(
+            "Subtipos visibles:",
+            options=FIXED_FACILITY_TYPES,
+            key="pm_fixed_subtypes_sel",
+            placeholder="Ningún subtipo seleccionado",
+        )
+
+    # Capas WMS oficiales de Neuquén (livianas, apagadas por defecto)
+    active_wms_layers = []
+    with st.expander("🗺️ Capas WMS Neuquén (En vivo)", expanded=False):
+        st.caption("Capas oficiales en tiempo real desde GeoServer Neuquén (apagadas por defecto para máxima velocidad).")
+        for wms_cfg in WMS_NEUQUEN_LAYERS:
+            if st.toggle(wms_cfg["label"], value=False, key=f"tog_{wms_cfg['key']}"):
+                active_wms_layers.append(wms_cfg["layer"])
 
     # --- BOTÓN ACTIVAR / DESACTIVAR MODO PINTAR ---
     if "modo_pintar_activo" not in st.session_state:
@@ -1789,23 +1846,36 @@ _eff_show_wh = show_warehouses and bool(_fam_toggles.get("Almacén", True))
 
 _pres_mode = bool(st.session_state.get("pm_presentation_mode", False))
 
+# Filtrar en Python antes de dibujar en Folium (sincroniza mapa + resumen del header + alta performance)
+filtered_equipment, filtered_facilities = filter_fleet_and_facilities(
+    equipment_list=equipment_all,
+    fixed_facilities=fixed_facilities_all,
+    show_inactive_or_base=show_inactive_base,
+    filter_operadoras=flt_empresas or None,
+    filter_yacimientos=flt_yacimientos or None,
+    filter_mobile_families=_effective_families,
+    filter_fixed_subtypes=flt_fixed_subtypes,
+    show_fixed_facilities=_eff_show_facs,
+    show_warehouses=_eff_show_wh,
+)
+
 add_fleet_and_bases_layers_to_map(
     mapa=mapa,
     sullair_bases=puntos_fijos,
-    equipment_list=equipment_all,
+    equipment_list=filtered_equipment,
     gdf_completo=gdf_completo,
     col_nombre=COL_NOMBRE,
     col_operadora=COL_OPERADORA,
     show_sullair_bases=_eff_show_bases,
     show_future_new=show_future_new,
-    show_inactive_or_base=show_inactive_base,
-    filter_companies=flt_empresas or None,
-    filter_families=_effective_families,
-    filter_yacimientos=flt_yacimientos or None,
-    fixed_facilities=fixed_facilities_all,
+    show_inactive_or_base=True,
+    filter_companies=None,
+    filter_families=None,
+    filter_yacimientos=None,
+    fixed_facilities=filtered_facilities,
     show_fixed_facilities=_eff_show_facs,
     show_warehouses=_eff_show_wh,
-    show_wms_ductos=show_wms_ductos,
+    active_wms_layers=active_wms_layers,
     layer_control_collapsed=(not _pres_mode),
 )
 
@@ -1875,7 +1945,7 @@ if _pres_mode:
                 {_logo_img_tag}
                 <div>
                     <div style="font-size:1.05rem;font-weight:800;line-height:1.1;">PetroMaps · Modo Presentación</div>
-                    <div style="font-size:0.78rem;opacity:0.78;">Cuenca Neuquina · {len(equipment_all)} equipos · {len(fixed_facilities_all)} plantas fijas</div>
+                    <div style="font-size:0.78rem;opacity:0.78;">Cuenca Neuquina · Flota en Campo: {len(filtered_equipment)} · Infraestructura Fija: {len(filtered_facilities)}</div>
                 </div>
             </div>
             """,
@@ -1907,16 +1977,20 @@ st.markdown(
             {_logo_img_tag}
             <div class="pm-title-wrap">
                 <div class="pm-brand-name">PetroMaps</div>
-                <div class="pm-subtitle">Visor de Áreas Hidrocarburíferas y Flotas</div>
+                <div class="pm-subtitle">Visor de Áreas Hidrocarburíferas, Flota e Infraestructura</div>
             </div>
-        </div>
-        <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
-            <span class="pm-pill-chip">🚜 {len(equipment_all)} equipos</span>
-            <span class="pm-pill-chip">🎨 {len(st.session_state.areas_pintadas)} áreas</span>
         </div>
     </div>
     """,
     unsafe_allow_html=True,
+)
+
+# 3 Indicadores limpios y desglosables reactivos a todos los filtros activos
+render_header_summary_popovers(
+    filtered_equipment=filtered_equipment,
+    filtered_facilities=filtered_facilities,
+    total_areas_activas=len(gdf_simplificado),
+    areas_pintadas_count=len(st.session_state.areas_pintadas),
 )
 
 _nav_options = [

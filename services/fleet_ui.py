@@ -44,7 +44,12 @@ from .geo_helpers import (
     haversine_km,
     resolve_area_operadora,
 )
-from .gis_facilities_sync import WMS_NEUQUEN_URL, sync_gis_facilities
+from .gis_facilities_sync import (
+    WMS_NEUQUEN_LAYERS,
+    WMS_NEUQUEN_URL,
+    import_nacion_facilities_from_file,
+    sync_gis_facilities,
+)
 from .hp_kml_sync import HP_KML_URL, sync_hp_kml_to_store
 from .salesforce_import import import_companies_from_salesforce_file
 from .sullair_go import SullairGoConnector
@@ -133,6 +138,144 @@ def _resolve_live_author_avatar(autor: str, saved_avatar: str, saved_color: str)
     return av, col
 
 
+def filter_fleet_and_facilities(
+    equipment_list: List[Dict[str, Any]],
+    fixed_facilities: List[Dict[str, Any]],
+    show_inactive_or_base: bool = False,
+    filter_operadoras: Optional[List[str]] = None,
+    filter_yacimientos: Optional[List[str]] = None,
+    filter_mobile_families: Optional[List[str]] = None,
+    filter_fixed_subtypes: Optional[List[str]] = None,
+    show_fixed_facilities: bool = True,
+    show_warehouses: bool = True,
+) -> tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+    """
+    Aplica todos los filtros activos en Python (antes de dibujar en Folium) para que
+    tanto el mapa como los badges desglosables del header reflejen exactamente el mismo universo.
+    """
+    op_set = {s.strip().lower() for s in (filter_operadoras or []) if s}
+    yac_set = {s.strip().lower() for s in (filter_yacimientos or []) if s}
+    fam_set = set(filter_mobile_families) if filter_mobile_families is not None else None
+    sub_set = set(filter_fixed_subtypes) if filter_fixed_subtypes is not None else None
+
+    filt_eq: List[Dict[str, Any]] = []
+    for eq in equipment_list or []:
+        if not eq.get("visible", True):
+            continue
+        estado = str(eq.get("estado") or "activo").lower()
+        if not show_inactive_or_base and estado in ("inactivo", "en_base"):
+            continue
+        fam = str(eq.get("familia") or "Perforador (RIG)").strip()
+        if fam_set is not None and fam not in fam_set:
+            continue
+        emp_low = str(eq.get("empresa") or "").strip().lower()
+        op_low = str(eq.get("operadora") or "").strip().lower()
+        if op_set and (emp_low not in op_set and op_low not in op_set):
+            continue
+        yac_low = str(eq.get("yacimiento") or "").strip().lower()
+        if yac_set and yac_low not in yac_set:
+            continue
+        filt_eq.append(eq)
+
+    filt_fac: List[Dict[str, Any]] = []
+    for fac in fixed_facilities or []:
+        if not fac.get("visible", True):
+            continue
+        if fac.get("lat") is None or fac.get("lon") is None:
+            continue
+        ftipo = str(fac.get("tipo") or "Otra Instalación Fija").strip()
+        if ftipo == "Almacén" and not show_warehouses:
+            continue
+        if ftipo != "Almacén" and not show_fixed_facilities:
+            continue
+        if sub_set is not None and ftipo not in sub_set:
+            continue
+        emp_low = str(fac.get("empresa") or "").strip().lower()
+        op_low = str(fac.get("operadora") or "").strip().lower()
+        if op_set and (emp_low not in op_set and op_low not in op_set):
+            continue
+        yac_low = str(fac.get("yacimiento") or "").strip().lower()
+        if yac_set and yac_low not in yac_set:
+            continue
+        filt_fac.append(fac)
+
+    return filt_eq, filt_fac
+
+
+def render_header_summary_popovers(
+    filtered_equipment: List[Dict[str, Any]],
+    filtered_facilities: List[Dict[str, Any]],
+    total_areas_activas: int,
+    areas_pintadas_count: int,
+) -> None:
+    """
+    Renderiza los 3 indicadores limpios y desglosables del header (sin ícono de tractor):
+    1. Flota en Campo (por tipo de equipo + origen Manual vs H&P)
+    2. Infraestructura Fija (por subtipo + origen Manual vs Neuquén GIS vs Nación)
+    3. Áreas (activas y pintadas)
+    """
+    c_b1, c_b2, c_b3 = st.columns(3)
+
+    # 1. FLOTA EN CAMPO
+    with c_b1:
+        with st.popover(f"Flota en Campo: {len(filtered_equipment)}", use_container_width=True):
+            st.markdown("**Desglose por tipo de equipo móvil**")
+            if not filtered_equipment:
+                st.caption("Sin equipos móviles visibles con los filtros actuales.")
+            else:
+                by_fam: Dict[str, int] = {}
+                by_src = {"Manual / Colaborativo": 0, "H&P (KML)": 0}
+                for e in filtered_equipment:
+                    f = str(e.get("familia") or "Otro")
+                    by_fam[f] = by_fam.get(f, 0) + 1
+                    src = str(e.get("source") or "manual").lower()
+                    if src == "hp_kml" or "helmerich" in str(e.get("empresa") or "").lower():
+                        by_src["H&P (KML)"] += 1
+                    else:
+                        by_src["Manual / Colaborativo"] += 1
+                for k, v in sorted(by_fam.items(), key=lambda x: (-x[1], x[0])):
+                    st.markdown(f"- **{k}:** {v}")
+                st.markdown("---")
+                st.markdown("**Por origen**")
+                for k, v in by_src.items():
+                    if v > 0:
+                        st.markdown(f"- {k}: **{v}**")
+
+    # 2. INFRAESTRUCTURA FIJA
+    with c_b2:
+        with st.popover(f"Infraestructura Fija: {len(filtered_facilities)}", use_container_width=True):
+            st.markdown("**Desglose por subtipo de instalación**")
+            if not filtered_facilities:
+                st.caption("Sin instalaciones fijas visibles con los filtros actuales.")
+            else:
+                by_sub: Dict[str, int] = {}
+                by_src = {"Manual": 0, "Neuquén GIS": 0, "Nación (CKAN / Res. 319)": 0}
+                for f in filtered_facilities:
+                    t = str(f.get("tipo") or "Otra Instalación Fija")
+                    by_sub[t] = by_sub.get(t, 0) + 1
+                    src = str(f.get("fuente_datos") or "manual").lower()
+                    if src == "wfs_neuquen":
+                        by_src["Neuquén GIS"] += 1
+                    elif src in ("ckan_nacion", "wfs_nacion"):
+                        by_src["Nación (CKAN / Res. 319)"] += 1
+                    else:
+                        by_src["Manual"] += 1
+                for k, v in sorted(by_sub.items(), key=lambda x: (-x[1], x[0])):
+                    st.markdown(f"- **{k}:** {v}")
+                st.markdown("---")
+                st.markdown("**Por origen**")
+                for k, v in by_src.items():
+                    if v > 0:
+                        st.markdown(f"- {k}: **{v}**")
+
+    # 3. ÁREAS
+    with c_b3:
+        with st.popover(f"Áreas: {total_areas_activas}", use_container_width=True):
+            st.markdown("**Áreas hidrocarburíferas**")
+            st.markdown(f"- Áreas en vista actual: **{total_areas_activas}**")
+            st.markdown(f"- Áreas pintadas en listado: **{areas_pintadas_count}**")
+
+
 def add_fleet_and_bases_layers_to_map(
     mapa: folium.Map,
     sullair_bases: List[Dict[str, Any]],
@@ -149,7 +292,7 @@ def add_fleet_and_bases_layers_to_map(
     fixed_facilities: Optional[List[Dict[str, Any]]] = None,
     show_fixed_facilities: bool = True,
     show_warehouses: bool = True,
-    show_wms_ductos: bool = False,
+    active_wms_layers: Optional[List[str]] = None,
     layer_control_collapsed: bool = True,
 ) -> None:
     """
@@ -445,17 +588,19 @@ def add_fleet_and_bases_layers_to_map(
             _add_fac_marker(fac, fg_alm)
         fg_alm.add_to(mapa)
 
-    # 6. Capa opcional liviana WMS: Ductos Troncales de Neuquén (sin guardar geometrías en BD)
-    if show_wms_ductos:
+    # 6. Capas opcionales livianas WMS de Neuquén (apagadas por defecto, transparent=True, PNG)
+    selected_wms = set(active_wms_layers or [])
+    for wms_cfg in WMS_NEUQUEN_LAYERS:
+        is_on = wms_cfg["layer"] in selected_wms
         folium.WmsTileLayer(
             url=WMS_NEUQUEN_URL,
-            name="🛢️ Ductos Troncales Neuquén (WMS)",
-            layers="Hidrocarburos:Ductos",
+            name=f"WMS · {wms_cfg['label']}",
+            layers=wms_cfg["layer"],
             fmt="image/png",
             transparent=True,
             overlay=True,
             control=True,
-            show=True,
+            show=is_on,
             attr="Subsecretaría de Hidrocarburos de Neuquén",
         ).add_to(mapa)
 
@@ -1363,12 +1508,12 @@ def render_admin_fleet_tab(
         with cg1:
             chk_sync_nqn = st.checkbox("Incluir Neuquén (GeoServer WFS)", value=True, key="adm_chk_gis_nqn")
         with cg2:
-            chk_sync_nac = st.checkbox("Incluir Nación (Res. 319/93 · Cuenca NQN)", value=True, key="adm_chk_gis_nac")
+            chk_sync_nac = st.checkbox("Incluir Nación (CKAN datos.gob.ar · Res. 319/93)", value=True, key="adm_chk_gis_nac")
 
         cb_gis1, cb_gis2 = st.columns(2)
         with cb_gis1:
             if st.button("🔄 Sincronizar Instalaciones GIS (Neuquén + Nación)", type="primary", use_container_width=True, key="adm_btn_sync_gis"):
-                with st.spinner("Consultando servicios WFS oficiales (respetando registros manuales)..."):
+                with st.spinner("Consultando Neuquén WFS y Nación CKAN (respetando registros manuales)..."):
                     res_gis = sync_gis_facilities(sync_neuquen=chk_sync_nqn, sync_nacion=chk_sync_nac)
                 if res_gis.get("ok"):
                     st.success(
@@ -1386,6 +1531,18 @@ def render_admin_fleet_tab(
                     f"**{m_res['reclassified']} reclasificadas / normalizadas**."
                 )
                 st.rerun()
+
+        with st.expander("📤 Respaldo manual: Subir CSV o ZIP-SHP de Nación (Res. 319/93)", expanded=False):
+            st.caption("Si el portal de datos nacional no responde, podés subir acá el archivo descargado manualmente.")
+            nac_file = st.file_uploader("Archivo CSV o ZIP (Shapefile) de Nación:", type=["csv", "zip"], key="adm_nac_manual_file")
+            if nac_file is not None and st.button("Importar archivo de Nación (con deduplicación)", key="adm_btn_imp_nac_file"):
+                with st.spinner("Procesando archivo de Nación..."):
+                    res_man = import_nacion_facilities_from_file(nac_file.getvalue(), nac_file.name)
+                if res_man.get("ok"):
+                    st.success(f"✅ Importación manual completada: **{res_man['inserted']} nuevas**, **{res_man['updated']} actualizadas**, **{res_man['skipped_dup']} omitidas**.")
+                    st.rerun()
+                else:
+                    st.error(res_man.get("error", "Error al procesar el archivo."))
 
         st.markdown("---")
         st.markdown("#### 🛰️ Futura Integración: Sullair Go")
