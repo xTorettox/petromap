@@ -1833,7 +1833,7 @@ if os.path.exists(_PETROMAPS_LOGO_PATH):
         _pm_logo_b64 = ""
 
 _logo_img_tag = (
-    f'<img src="data:image/png;base64,{_pm_logo_b64}" alt="PetroMaps" />'
+    f'<img src="data:image/png;base64,{_pm_logo_b64}" alt="PetroMaps" style="height:40px;width:auto;max-height:40px;object-fit:contain;border-radius:8px;flex-shrink:0;" />'
     if _pm_logo_b64
     else '<span style="font-size:1.75rem;">🛢️</span>'
 )
