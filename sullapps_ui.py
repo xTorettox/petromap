@@ -547,6 +547,26 @@ def inject_custom_css() -> None:
             fill: #10B981 !important;
             color: #10B981 !important;
         }
+        @media (max-width: 768px) {
+            [data-testid="collapsedControl"],
+            [data-testid="stSidebarCollapsedControl"],
+            [data-testid="stExpandSidebarButton"] {
+                background: #006837 !important;
+                border-color: #34D399 !important;
+                color: #FFFFFF !important;
+            }
+            [data-testid="stSidebarCollapsedControl"] [data-testid="stExpandSidebarButton"],
+            [data-testid="collapsedControl"] [data-testid="stExpandSidebarButton"] {
+                background: transparent !important;
+                border: none !important;
+            }
+            [data-testid="collapsedControl"] svg,
+            [data-testid="stSidebarCollapsedControl"] svg,
+            [data-testid="stExpandSidebarButton"] svg {
+                fill: #FFFFFF !important;
+                color: #FFFFFF !important;
+            }
+        }
         h1, h2, h3, h4, h5, h6,
         .stMarkdown, .stMarkdown p, .stMarkdown li, .stMarkdown span,
         label, [data-testid="stWidgetLabel"], [data-testid="stMetricValue"],
@@ -710,9 +730,11 @@ def inject_custom_css() -> None:
             background: transparent !important;
             height: 3.1rem !important;
             min-height: 3.1rem !important;
+            top: 0 !important;
+            transform: none !important;
             overflow: visible !important;
             pointer-events: none !important;
-            z-index: 2147483000 !important;
+            z-index: 999990 !important;
         }}
         header[data-testid="stHeader"] [data-testid="stToolbar"],
         [data-testid="collapsedControl"],
@@ -722,7 +744,7 @@ def inject_custom_css() -> None:
             pointer-events: auto !important;
             visibility: visible !important;
             opacity: 1 !important;
-            z-index: 2147483600 !important;
+            z-index: 999999 !important;
         }}
         [data-testid="collapsedControl"],
         [data-testid="stSidebarCollapsedControl"],
@@ -731,8 +753,10 @@ def inject_custom_css() -> None:
             align-items: center !important;
             justify-content: center !important;
             position: fixed !important;
-            top: 0.7rem !important;
-            left: 0.7rem !important;
+            top: 10px !important;
+            left: 12px !important;
+            transform: none !important;
+            margin: 0 !important;
             background: #FFFFFF !important;
             border: 2px solid #006837 !important;
             border-radius: 10px !important;
@@ -740,24 +764,21 @@ def inject_custom_css() -> None:
             color: #006837 !important;
             min-width: 2.55rem !important;
             min-height: 2.55rem !important;
-            width: 2.55rem !important;
-            height: 2.55rem !important;
+            width: auto !important;
+            height: auto !important;
+            padding: 4px 8px !important;
         }}
-        @media (max-width: 768px) {{
-            [data-testid="collapsedControl"],
-            [data-testid="stSidebarCollapsedControl"],
-            [data-testid="stExpandSidebarButton"] {{
-                top: 0.65rem !important;
-                left: 0.65rem !important;
-                min-width: 2.75rem !important;
-                min-height: 2.75rem !important;
-                width: 2.75rem !important;
-                height: 2.75rem !important;
-                box-shadow: 0 4px 16px rgba(0, 0, 0, 0.28) !important;
-            }}
-            section[data-testid="stSidebar"] {{
-                z-index: 2147483610 !important;
-            }}
+        [data-testid="stSidebarCollapsedControl"] [data-testid="stExpandSidebarButton"],
+        [data-testid="collapsedControl"] [data-testid="stExpandSidebarButton"] {{
+            position: static !important;
+            top: auto !important;
+            left: auto !important;
+            border: none !important;
+            box-shadow: none !important;
+            background: transparent !important;
+            padding: 0 !important;
+            min-width: auto !important;
+            min-height: auto !important;
         }}
         header[data-testid="stHeader"] button,
         [data-testid="collapsedControl"] button,
@@ -776,15 +797,88 @@ def inject_custom_css() -> None:
             fill: #006837 !important;
             color: #006837 !important;
         }}
+        @media (max-width: 768px) {{
+            [data-testid="collapsedControl"],
+            [data-testid="stSidebarCollapsedControl"],
+            [data-testid="stExpandSidebarButton"] {{
+                position: fixed !important;
+                top: 10px !important;
+                left: 12px !important;
+                z-index: 999999 !important;
+                transform: none !important;
+                margin: 0 !important;
+                background: #006837 !important;
+                color: #FFFFFF !important;
+                border: 1.5px solid #FFFFFF !important;
+                border-radius: 999px !important;
+                padding: 6px 12px !important;
+                min-width: auto !important;
+                min-height: 2.25rem !important;
+                width: auto !important;
+                height: auto !important;
+                box-shadow: 0 4px 14px rgba(0, 0, 0, 0.28) !important;
+            }}
+            [data-testid="stSidebarCollapsedControl"] [data-testid="stExpandSidebarButton"],
+            [data-testid="collapsedControl"] [data-testid="stExpandSidebarButton"] {{
+                position: static !important;
+                border: none !important;
+                box-shadow: none !important;
+                background: transparent !important;
+                padding: 0 !important;
+                min-height: auto !important;
+            }}
+            [data-testid="collapsedControl"] button,
+            [data-testid="stSidebarCollapsedControl"] button,
+            [data-testid="stExpandSidebarButton"] button,
+            button[data-testid="stExpandSidebarButton"] {{
+                display: inline-flex !important;
+                align-items: center !important;
+                justify-content: center !important;
+                gap: 6px !important;
+                background: transparent !important;
+                border: none !important;
+                padding: 0 !important;
+                margin: 0 !important;
+                width: auto !important;
+                height: auto !important;
+                min-width: auto !important;
+                min-height: auto !important;
+                color: #FFFFFF !important;
+            }}
+            [data-testid="collapsedControl"] svg,
+            [data-testid="stSidebarCollapsedControl"] svg,
+            [data-testid="stExpandSidebarButton"] svg {{
+                fill: #FFFFFF !important;
+                color: #FFFFFF !important;
+            }}
+            [data-testid="collapsedControl"] > button::after,
+            [data-testid="stSidebarCollapsedControl"] > button::after,
+            [data-testid="stExpandSidebarButton"] > button::after,
+            button[data-testid="stExpandSidebarButton"]::after {{
+                content: "Filtros y Mapa";
+                font-size: 0.82rem;
+                font-weight: 700;
+                color: #FFFFFF !important;
+                white-space: nowrap;
+                line-height: 1;
+            }}
+            section[data-testid="stSidebar"] {{
+                z-index: 1000010 !important;
+            }}
+        }}
 
         /* Clean container spacing for embedded & full-screen views */
+        .main .block-container,
+        [data-testid="stMainBlockContainer"],
         .block-container {{
             padding-top: 1.75rem !important;
             padding-bottom: 2.5rem !important;
         }}
         @media (max-width: 768px) {{
+            .main .block-container,
+            [data-testid="stMainBlockContainer"],
             .block-container {{
-                padding-top: 3.35rem !important;
+                padding-top: 3.4rem !important;
                 padding-left: 0.85rem !important;
                 padding-right: 0.85rem !important;
                 padding-bottom: 2.25rem !important;

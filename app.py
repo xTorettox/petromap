@@ -1457,28 +1457,34 @@ with st.sidebar:
     st.divider()
 
     # --- 1. BÚSQUEDA DE LINK O COORDENADAS (PROTAGÓNICO) ---
+    def _limpiar_busqueda_coords():
+        st.session_state["input_coords"] = ""
+        st.session_state["punto_buscado"] = None
+        st.session_state["busqueda_estado"] = None
+        st.session_state["ultimas_coordenadas"] = None
+        st.session_state["ultima_operadora"] = None
+        st.session_state["ultimo_nombre_area"] = None
+
     st.markdown("### 📍 Buscar Link o Coordenadas")
-    c_inp, c_go, c_clr = st.columns([3.0, 0.85, 0.85])
-    with c_inp:
-        st.text_input(
-            "Link de Maps, GMS o Decimales:",
-            key="input_coords",
-            on_change=programar_busqueda,
-            placeholder="Link de Google Maps o coordenadas",
-            label_visibility="collapsed",
-        )
+    st.text_input(
+        "Link de Maps, GMS o Decimales:",
+        key="input_coords",
+        on_change=programar_busqueda,
+        placeholder="Link de Google Maps, GMS o Decimal",
+        label_visibility="collapsed",
+    )
+    c_go, c_clr = st.columns(2)
     with c_go:
-        if st.button("🔍", key="btn_buscar_coords", use_container_width=True, help="Buscar ubicación"):
+        if st.button("🔍 Buscar", type="primary", use_container_width=True, key="btn_buscar_coords"):
             programar_busqueda()
     with c_clr:
-        if st.button("✕", key="btn_clear_coord_only", use_container_width=True, help="Limpiar solo la coordenada buscada"):
-            st.session_state.punto_buscado = None
-            st.session_state.input_coords = ""
-            st.session_state.busqueda_estado = None
-            st.session_state.ultimas_coordenadas = None
-            st.session_state.ultima_operadora = None
-            st.session_state.ultimo_nombre_area = None
-            st.rerun()
+        st.button(
+            "✕ Limpiar",
+            use_container_width=True,
+            key="btn_limpiar_coords",
+            on_click=_limpiar_busqueda_coords,
+            help="Limpiar solo la coordenada buscada",
+        )
 
     search_status_slot = st.empty()
     if st.session_state.pop("_pending_search_run", False):
