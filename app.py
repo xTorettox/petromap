@@ -1616,9 +1616,9 @@ with st.sidebar:
         key="flt_fleet_yacs",
     )
 
-    # Bloque A: Flota en Campo (Móviles — ON por defecto)
-    with st.expander("Flota en Campo (Móviles)", expanded=True):
-        show_mobile_fleet = st.toggle("Mostrar Flota en Campo", value=True, key="tog_mobile_fleet")
+    # Bloque A: Equipos activos registrados (Móviles — ON por defecto)
+    with st.expander("Equipos activos registrados", expanded=True):
+        show_mobile_fleet = st.toggle("Mostrar Equipos activos registrados", value=True, key="tog_mobile_fleet")
         flt_familias = st.multiselect(
             "Familias móviles:",
             options=MOBILE_FAMILY_NAMES,
@@ -1906,61 +1906,8 @@ else:
     tile_url = "https://mt1.google.com/vt/lyrs=m&hl=es&x={x}&y={y}&z={z}"
     tile_attr = "Cartografía HD &copy; Google Maps / SullApps GIS"
 
-mapa = folium.Map(
-    location=CENTRO_DEFECTO,
-    zoom_start=7,
-    tiles=None,
-    max_zoom=20,
-    prefer_canvas=True,
-)
-
-mapa.get_root().header.add_child(
-    folium.Element(
-        "<style>"
-        ".leaflet-tooltip { white-space: normal !important; max-width: 335px !important; "
-        "word-wrap: break-word !important; overflow-wrap: break-word !important; "
-        "padding: 8px 10px !important; border-radius: 10px !important; box-shadow: 0 8px 22px rgba(15,23,42,0.18) !important; }"
-        ".leaflet-popup-content { margin: 10px 12px !important; }"
-        "</style>"
-    )
-)
-
-folium.TileLayer(
-    tiles=tile_url,
-    attr=tile_attr,
-    name=tema_actual,
-    max_zoom=20,
-    max_native_zoom=20,
-    control=False,
-).add_to(mapa)
-
-if usar_filtro_oscuro_css:
-    mapa.get_root().header.add_child(
-        folium.Element(
-            "<style>"
-            ".leaflet-tile-pane { filter: invert(100%) hue-rotate(180deg) brightness(95%) contrast(90%); }"
-            ".leaflet-container { background: #0f172a !important; }"
-            "</style>"
-        )
-    )
-
 tooltip_fields = [COL_NOMBRE, COL_OPERADORA, "provincia"] if "provincia" in gdf_mapa_visible.columns else [COL_NOMBRE, COL_OPERADORA]
 tooltip_aliases = ["🛢️ Área:", "🏢 Operadora:", "🗺️ Provincia:"] if "provincia" in gdf_mapa_visible.columns else ["🛢️ Área:", "🏢 Operadora:"]
-
-folium.GeoJson(
-    gdf_mapa_visible,
-    name="Áreas Concesionadas",
-    style_function=estilo_iluminado,
-    tooltip=folium.GeoJsonTooltip(
-        fields=tooltip_fields,
-        aliases=tooltip_aliases,
-        style=(
-            "background-color: #0F172A; color: #F8FAFC; border: 1px solid #38BDF8; border-radius: 6px; padding: 6px 10px; font-family: sans-serif;"
-            if es_modo_oscuro
-            else "background-color: #FFFFFF; color: #1F2937; border: 1px solid #006837; border-radius: 6px; padding: 6px 10px; font-family: sans-serif;"
-        ),
-    ),
-).add_to(mapa)
 
 _pres_mode = bool(st.session_state.get("pm_presentation_mode", False))
 
@@ -1982,36 +1929,6 @@ filtered_equipment, filtered_facilities = filter_fleet_and_facilities(
     area_provincia_map=area_provincia_map,
 )
 
-add_fleet_and_bases_layers_to_map(
-    mapa=mapa,
-    sullair_bases=puntos_fijos,
-    equipment_list=filtered_equipment,
-    gdf_completo=gdf_completo,
-    col_nombre=COL_NOMBRE,
-    col_operadora=COL_OPERADORA,
-    show_sullair_bases=show_sullair_bases,
-    show_sullair_nacional=show_sullair_nacional,
-    show_future_new=show_future_new,
-    show_inactive_or_base=True,
-    filter_companies=None,
-    filter_families=None,
-    filter_yacimientos=None,
-    fixed_facilities=filtered_facilities,
-    show_fixed_facilities=(show_fixed_manual or _eff_show_fixed_gis),
-    show_warehouses=(show_fixed_manual or _eff_show_fixed_gis),
-    active_wms_layers=active_wms_layers,
-    layer_control_collapsed=(not _pres_mode),
-)
-
-if st.session_state.punto_buscado:
-    folium.Marker(
-        st.session_state.punto_buscado,
-        popup="📍 Punto Buscado",
-        icon=folium.Icon(color="red", icon="info-sign"),
-    ).add_to(mapa)
-
-# Snapshot HTML sin Flota Sullair (dbSmartFleet) para proteger reportes compartidos externamente
-_html_public_bytes = None
 filtered_dbsf = []
 if dbsf_enabled and show_dbsf_live and dbsf_vehicles_all:
     filtered_dbsf = filter_dbsmartfleet_vehicles(
@@ -2026,9 +1943,101 @@ if dbsf_enabled and show_dbsf_live and dbsf_vehicles_all:
         filter_yacimientos=flt_yacimientos or None,
         filter_provincias=flt_provincias or None,
     )
-    if filtered_dbsf:
-        _html_public_bytes = mapa.get_root().render().encode("utf-8")
-        add_dbsmartfleet_layer_to_map(mapa, filtered_dbsf, show=True)
+
+
+def _construir_mapa_folium(include_dbsf: bool = False) -> folium.Map:
+    """
+    Construye una instancia fresca de `folium.Map` con todas las capas y `LayerControl` al final.
+    Nunca se llama `.get_root().render()` sobre la instancia que se entrega a `st_folium()`.
+    """
+    m = folium.Map(
+        location=CENTRO_DEFECTO,
+        zoom_start=7,
+        tiles=None,
+        max_zoom=20,
+        prefer_canvas=True,
+    )
+    m.get_root().header.add_child(
+        folium.Element(
+            "<style>"
+            ".leaflet-tooltip { white-space: normal !important; max-width: 335px !important; "
+            "word-wrap: break-word !important; overflow-wrap: break-word !important; "
+            "padding: 8px 10px !important; border-radius: 10px !important; box-shadow: 0 8px 22px rgba(15,23,42,0.18) !important; }"
+            ".leaflet-popup-content { margin: 10px 12px !important; }"
+            "</style>"
+        )
+    )
+    folium.TileLayer(
+        tiles=tile_url,
+        attr=tile_attr,
+        name=tema_actual,
+        max_zoom=20,
+        max_native_zoom=20,
+        control=False,
+    ).add_to(m)
+
+    if usar_filtro_oscuro_css:
+        m.get_root().header.add_child(
+            folium.Element(
+                "<style>"
+                ".leaflet-tile-pane { filter: invert(100%) hue-rotate(180deg) brightness(95%) contrast(90%); }"
+                ".leaflet-container { background: #0f172a !important; }"
+                "</style>"
+            )
+        )
+
+    folium.GeoJson(
+        gdf_mapa_visible,
+        name="Áreas Concesionadas",
+        style_function=estilo_iluminado,
+        tooltip=folium.GeoJsonTooltip(
+            fields=tooltip_fields,
+            aliases=tooltip_aliases,
+            style=(
+                "background-color: #0F172A; color: #F8FAFC; border: 1px solid #38BDF8; border-radius: 6px; padding: 6px 10px; font-family: sans-serif;"
+                if es_modo_oscuro
+                else "background-color: #FFFFFF; color: #1F2937; border: 1px solid #006837; border-radius: 6px; padding: 6px 10px; font-family: sans-serif;"
+            ),
+        ),
+    ).add_to(m)
+
+    add_fleet_and_bases_layers_to_map(
+        mapa=m,
+        sullair_bases=puntos_fijos,
+        equipment_list=filtered_equipment,
+        gdf_completo=gdf_completo,
+        col_nombre=COL_NOMBRE,
+        col_operadora=COL_OPERADORA,
+        show_sullair_bases=show_sullair_bases,
+        show_sullair_nacional=show_sullair_nacional,
+        show_future_new=show_future_new,
+        show_inactive_or_base=True,
+        filter_companies=None,
+        filter_families=None,
+        filter_yacimientos=None,
+        fixed_facilities=filtered_facilities,
+        show_fixed_facilities=(show_fixed_manual or _eff_show_fixed_gis),
+        show_warehouses=(show_fixed_manual or _eff_show_fixed_gis),
+        active_wms_layers=active_wms_layers,
+        layer_control_collapsed=(not _pres_mode),
+        add_layer_control=False,
+    )
+
+    if st.session_state.punto_buscado:
+        folium.Marker(
+            st.session_state.punto_buscado,
+            popup="📍 Punto Buscado",
+            icon=folium.Icon(color="red", icon="info-sign"),
+        ).add_to(m)
+
+    if include_dbsf and filtered_dbsf:
+        add_dbsmartfleet_layer_to_map(m, filtered_dbsf, show=True)
+
+    folium.LayerControl(position="topright", collapsed=(not _pres_mode)).add_to(m)
+    return m
+
+
+mapa = _construir_mapa_folium(include_dbsf=bool(dbsf_enabled and show_dbsf_live and filtered_dbsf))
 
 
 def _render_selection_legend_strip(legend_items: list[tuple[str, str]]) -> None:
@@ -2089,7 +2098,7 @@ def _open_export_modal():
         auto_legend=auto_legend,
     )
     resumen_str = (
-        f"Flota en Campo: {len(filtered_equipment)} · "
+        f"Equipos activos registrados: {len(filtered_equipment)} · "
         f"Infraestructura Fija: {len(filtered_facilities)} · "
         f"Áreas visibles: {len(gdf_mapa_visible)}"
         + (f" · Flota Sullair (interno): {len(filtered_dbsf)}" if include_dbsf_export else "")
@@ -2100,10 +2109,8 @@ def _open_export_modal():
         auto_legend=auto_legend,
         resumen_texto=resumen_str,
     )
-    if include_dbsf_export or _html_public_bytes is None:
-        html_interactive_bytes = mapa.get_root().render().encode("utf-8")
-    else:
-        html_interactive_bytes = _html_public_bytes
+    mapa_export = _construir_mapa_folium(include_dbsf=bool(include_dbsf_export))
+    html_interactive_bytes = mapa_export.get_root().render().encode("utf-8")
 
     st.caption(resumen_str)
     st.image(png_bytes, use_container_width=True)
@@ -2226,7 +2233,8 @@ _logo_img_tag = (
 )
 
 if _pres_mode:
-    _html_pres_bytes = mapa.get_root().render().encode("utf-8")
+    _mapa_pres = _construir_mapa_folium(include_dbsf=bool(dbsf_enabled and show_dbsf_live and filtered_dbsf))
+    _html_pres_bytes = _mapa_pres.get_root().render().encode("utf-8")
     st.markdown(
         """
         <style>
@@ -2255,7 +2263,7 @@ if _pres_mode:
                 {_logo_img_tag}
                 <div>
                     <div style="font-size:1.05rem;font-weight:800;line-height:1.1;">PetroMaps · Modo Presentación</div>
-                    <div style="font-size:0.78rem;opacity:0.78;">Cuenca Neuquina · Flota en Campo: {len(filtered_equipment)} · Infraestructura Fija: {len(filtered_facilities)}</div>
+                    <div style="font-size:0.78rem;opacity:0.78;">Cuenca Neuquina · Equipos activos registrados: {len(filtered_equipment)} · Infraestructura Fija: {len(filtered_facilities)}</div>
                 </div>
             </div>
             """,
