@@ -55,6 +55,18 @@ from .gis_facilities_sync import (
     sync_national_areas_cuenca_neuquina,
 )
 from .hp_kml_sync import HP_KML_URL, sync_hp_kml_to_store
+from .dbsmartfleet_sync import (
+    fetch_dbsmartfleet_vehicles,
+    get_dbsmartfleet_config,
+    get_dbsmartfleet_credentials,
+    load_dbsmartfleet_status,
+    set_dbsmartfleet_config,
+)
+try:
+    from sullapps_ui import track_sullapps_event
+except Exception:
+    def track_sullapps_event(*args, **kwargs):
+        pass
 from .salesforce_import import import_companies_from_salesforce_file
 from .sullair_go import SullairGoConnector
 
@@ -248,18 +260,23 @@ def render_header_summary_popovers(
     filtered_facilities: List[Dict[str, Any]],
     total_areas_activas: int,
     areas_pintadas_count: int,
+    dbsmartfleet_vehicles: Optional[List[Dict[str, Any]]] = None,
 ) -> None:
     """
     Renderiza los 3 indicadores limpios y desglosables del header (sin ícono de tractor):
-    1. Flota en Campo (por tipo de equipo + origen Manual vs H&P)
+    1. Flota en Campo (por tipo de equipo + origen Manual vs H&P + Flota Sullair GPS aparte si está activa)
     2. Infraestructura Fija (por subtipo + origen Manual vs Neuquén GIS vs Nación)
-    3. Áreas (activas y pintadas)
+    3. Áreas (activas y destacadas)
     """
     c_b1, c_b2, c_b3 = st.columns(3)
+    dbsf_list = dbsmartfleet_vehicles or []
 
     # 1. FLOTA EN CAMPO
     with c_b1:
-        with st.popover(f"Flota en Campo: {len(filtered_equipment)}", use_container_width=True):
+        _flota_label = f"Flota en Campo: {len(filtered_equipment)}"
+        if dbsf_list:
+            _flota_label += f" (+{len(dbsf_list)} Sullair)"
+        with st.popover(_flota_label, use_container_width=True):
             st.markdown("**Desglose por tipo de equipo móvil**")
             if not filtered_equipment:
                 st.caption("Sin equipos móviles visibles con los filtros actuales.")
@@ -281,6 +298,15 @@ def render_header_summary_popovers(
                 for k, v in by_src.items():
                     if v > 0:
                         st.markdown(f"- {k}: **{v}**")
+            if dbsf_list:
+                n_alq = sum(1 for v in dbsf_list if v.get("is_rented"))
+                n_alr = sum(1 for v in dbsf_list if v.get("service_alert"))
+                st.markdown("---")
+                st.markdown(f"**Flota Sullair GPS (dbSmartFleet): {len(dbsf_list)}**")
+                st.markdown(f"- Alquilados (ALQ / Facturando): **{n_alq}**")
+                st.markdown(f"- Disponibles / Otros: **{len(dbsf_list) - n_alq}**")
+                if n_alr > 0:
+                    st.markdown(f"- Próximo service / Alerta: **{n_alr}**")
 
     # 2. INFRAESTRUCTURA FIJA
     with c_b2:
@@ -1136,6 +1162,13 @@ def render_collaborative_tab(
                         "autor_color": str(_sso_p.get("avatar_color") or ""),
                     }
                     upsert_equipment(payload, autor=current_user_name)
+                    track_sullapps_event(
+                        "petromaps",
+                        str(_sso_p.get("username") or ""),
+                        "pin_created",
+                        event_label=f"{final_emp} - {eq_name.strip()}",
+                        meta={"kind": "equipment", "tipo": tipo_eq},
+                    )
                     st.success(f"✅ Aporte guardado por **{current_user_name}** para **{final_emp} — {eq_name.strip()}**.")
                     st.rerun()
 
@@ -1247,6 +1280,13 @@ def render_collaborative_tab(
                                 "autor_color": str(_sso_p.get("avatar_color") or ""),
                             },
                             autor=current_user_name,
+                        )
+                        track_sullapps_event(
+                            "petromaps",
+                            str(_sso_p.get("username") or ""),
+                            "pin_created",
+                            event_label=f"{fac_name.strip()} ({fac_type})",
+                            meta={"kind": "fixed_facility", "tipo": fac_type},
                         )
                         st.success(f"✅ Instalación fija **{fac_name.strip()}** ({fac_type}) guardada por **{current_user_name}**.")
                         st.rerun()
@@ -1543,6 +1583,14 @@ def render_admin_fleet_tab(
             with st.spinner("Descargando y procesando KML de H&P..."):
                 res = sync_hp_kml_to_store(gdf=gdf_completo, col_nombre=col_nombre, col_operadora=col_operadora)
             if res.get("ok"):
+                _sso_adm = st.session_state.get("_sullapps_sso_payload") or {}
+                track_sullapps_event(
+                    "petromaps",
+                    str(_sso_adm.get("username") or ""),
+                    "gis_sync",
+                    event_label="H&P KML",
+                    meta={"source": "hp_kml", "rigs": res.get("rigs_synced", 0)},
+                )
                 st.success(f"✅ Sincronizados {res.get('rigs_synced', 0)} RIGs ({res.get('rigs_current', 0)} actuales, {res.get('rigs_future', 0)} NEW).")
                 st.rerun()
             else:
@@ -1577,6 +1625,14 @@ def render_admin_fleet_tab(
                 with st.spinner("Consultando Neuquén WFS y Nación CKAN (respetando registros manuales)..."):
                     res_gis = sync_gis_facilities(sync_neuquen=chk_sync_nqn, sync_nacion=chk_sync_nac)
                 if res_gis.get("ok"):
+                    _sso_adm = st.session_state.get("_sullapps_sso_payload") or {}
+                    track_sullapps_event(
+                        "petromaps",
+                        str(_sso_adm.get("username") or ""),
+                        "gis_sync",
+                        event_label="GIS Instalaciones",
+                        meta={"inserted": res_gis.get("inserted", 0), "updated": res_gis.get("updated", 0)},
+                    )
                     st.success(
                         f"✅ Sync GIS finalizada: **{res_gis['inserted']} nuevas**, **{res_gis['updated']} actualizadas**, "
                         f"**{res_gis['skipped_dup']} omitidas**."
@@ -1648,6 +1704,85 @@ def render_admin_fleet_tab(
             with ccart2:
                 if restaurar_backup_fn and st.button("↩️ Restaurar Backup Anterior", use_container_width=True, key="adm_btn_rbk_shp"):
                     restaurar_backup_fn()
+
+        st.markdown("---")
+        st.markdown("#### 📡 Integración dbSmartFleet (Flota Sullair en Vivo)")
+        dbsf_cfg = get_dbsmartfleet_config()
+        dbsf_creds = get_dbsmartfleet_credentials()
+        dbsf_stat = load_dbsmartfleet_status()
+
+        c_db1, c_db2 = st.columns([2, 1.4])
+        with c_db1:
+            new_dbsf_enabled = st.toggle(
+                "Habilitar capa Flota Sullair en Vivo",
+                value=bool(dbsf_cfg.get("dbsmartfleet_enabled", False)),
+                key="adm_tog_dbsmartfleet_enabled",
+                help="Si está en OFF, la capa desaparece del mapa, filtros y header para todos los usuarios y no se consulta el endpoint.",
+            )
+            new_keep_snap = st.checkbox(
+                "Mantener último snapshot cacheado si falla autenticación (401/403)",
+                value=bool(dbsf_cfg.get("keep_snapshot_on_auth_error", False)),
+                key="adm_chk_dbsf_keep_snap",
+            )
+            if (
+                new_dbsf_enabled != bool(dbsf_cfg.get("dbsmartfleet_enabled", False))
+                or new_keep_snap != bool(dbsf_cfg.get("keep_snapshot_on_auth_error", False))
+            ):
+                set_dbsmartfleet_config(new_dbsf_enabled, keep_snapshot_on_auth_error=new_keep_snap)
+                st.toast("Configuración de dbSmartFleet guardada.")
+                st.rerun()
+
+        with c_db2:
+            if not dbsf_creds.get("api_url"):
+                st.warning("Falta `DBSMARTFLEET_API_URL` en `secrets.toml`.")
+            else:
+                auth_info = []
+                if dbsf_creds.get("bearer_token"):
+                    auth_info.append("Bearer")
+                if dbsf_creds.get("cookie"):
+                    auth_info.append("Cookie")
+                st.caption(
+                    f"Endpoint configurado en secrets · Auth opcional: {', '.join(auth_info) if auth_info else 'Ninguna'}"
+                )
+            if st.button("🔄 Sincronizar ahora", type="primary", use_container_width=True, key="adm_btn_sync_dbsf"):
+                with st.spinner("Consultando telemetría de dbSmartFleet..."):
+                    res_db = fetch_dbsmartfleet_vehicles(
+                        gdf=gdf_completo,
+                        col_nombre=col_nombre,
+                        col_operadora=col_operadora,
+                        force_refresh=True,
+                    )
+                if res_db.get("ok"):
+                    st.success(
+                        f"✅ Sincronizados **{res_db.get('total', 0)} equipos** "
+                        f"({res_db.get('cuenca_neuquina', 0)} en Cuenca Neuquina, "
+                        f"{res_db.get('alquilados', 0)} alquilados, "
+                        f"{res_db.get('service_alerts', 0)} con alerta/próx. service)."
+                    )
+                    st.rerun()
+                elif res_db.get("auth_error"):
+                    st.error(f"🔐 {res_db.get('error')}")
+                else:
+                    st.warning(f"⚠️ {res_db.get('error')}")
+
+        if dbsf_stat:
+            if dbsf_stat.get("auth_error"):
+                st.error(
+                    f"🔐 **Último estado ({str(dbsf_stat.get('last_sync', ''))[:16]}):** "
+                    f"{dbsf_stat.get('error', 'El endpoint requiere autenticación; cargá credenciales en secrets o desactivá el toggle.')}"
+                )
+            elif not dbsf_stat.get("ok") and dbsf_stat.get("error"):
+                st.warning(
+                    f"⚠️ **Último estado ({str(dbsf_stat.get('last_sync', ''))[:16]}):** {dbsf_stat.get('error')}"
+                )
+            else:
+                st.info(
+                    f"**Última sync dbSmartFleet:** `{str(dbsf_stat.get('last_sync', 'Nunca'))[:19]}` | "
+                    f"**Total:** {dbsf_stat.get('total', 0)} | "
+                    f"**Cuenca Neuquina:** {dbsf_stat.get('cuenca_neuquina', 0)} | "
+                    f"**Alquilados:** {dbsf_stat.get('alquilados', 0)} | "
+                    f"**Próx. service / alerta:** {dbsf_stat.get('service_alerts', 0)}"
+                )
 
         st.markdown("---")
         st.markdown("#### 🛰️ Futura Integración: Sullair Go")

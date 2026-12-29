@@ -15,6 +15,7 @@ import hmac
 import hashlib
 import time
 import random
+import threading
 import urllib.parse
 import urllib.request
 from contextlib import contextmanager
@@ -31,6 +32,10 @@ SULLAIR_TEXT = "#1F2937"
 ECOSYSTEM_API_URL = os.environ.get(
     "SULLAPPS_ECOSYSTEM_API_URL",
     "https://sullapps.fedev.com.ar/api/ecosystem.php",
+)
+TRACK_EVENT_API_URL = os.environ.get(
+    "SULLAPPS_TRACK_EVENT_API_URL",
+    "https://sullapps.fedev.com.ar/api/track_event.php",
 )
 
 DEFAULT_QUOTES = {
@@ -975,3 +980,70 @@ def inject_custom_css() -> None:
         """,
         unsafe_allow_html=True,
     )
+
+
+def track_sullapps_event(
+    app_slug: str,
+    username: str,
+    event_name: str,
+    event_label: str = "",
+    meta: dict | None = None,
+) -> None:
+    """
+    Envía un evento de valor firmado con HMAC-SHA256 hacia `/api/track_event.php`
+    en un hilo en segundo plano (daemon=True, timeout=2s, fallos silenciosos).
+    Nunca frena ni interrumpe la UI de Streamlit.
+    """
+    slug = str(app_slug or "").strip().lower()
+    ev_name = str(event_name or "").strip().lower()
+    if not slug or not ev_name:
+        return
+
+    secret = _get_sso_secret()
+    if not secret:
+        return
+
+    uname = str(username or "").strip().lower()
+    if not uname:
+        try:
+            sso_cached = st.session_state.get("_sullapps_sso_payload") or {}
+            uname = str(sso_cached.get("username") or "").strip().lower()
+        except Exception:
+            uname = ""
+
+    payload_dict: dict = {
+        "app_slug": slug,
+        "username": uname,
+        "event_name": ev_name,
+        "event_label": str(event_label or "").strip()[:255],
+        "ts": int(time.time()),
+    }
+    if isinstance(meta, dict) and meta:
+        payload_dict["meta"] = meta
+
+    raw_bytes = json.dumps(payload_dict, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    sig = hmac.new(secret.encode("utf-8"), raw_bytes, hashlib.sha256).hexdigest()
+
+    def _send_async() -> None:
+        try:
+            req = urllib.request.Request(
+                TRACK_EVENT_API_URL,
+                data=raw_bytes,
+                method="POST",
+                headers={
+                    "Content-Type": "application/json; charset=utf-8",
+                    "X-SullApps-Signature": sig,
+                    "User-Agent": "SullApps-EventTracker/1.0",
+                },
+            )
+            with urllib.request.urlopen(req, timeout=2):
+                pass
+        except Exception:
+            pass
+
+    try:
+        t = threading.Thread(target=_send_async, daemon=True)
+        t.start()
+    except Exception:
+        pass
+

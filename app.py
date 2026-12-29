@@ -43,6 +43,7 @@ from sullapps_ui import (
     verify_sullapps_sso,
     clear_sullapps_sso,
     render_sullapps_portal_notice,
+    track_sullapps_event,
 )
 
 from services.fleet_store import (
@@ -55,6 +56,12 @@ from services.fleet_store import (
 from services.hp_kml_sync import sync_hp_kml_to_store
 from services.geo_helpers import FAMILY_NAMES, FIXED_FACILITY_TYPES, MOBILE_FAMILY_NAMES, compute_staleness_alerts
 from services.gis_facilities_sync import FILE_AREAS_NACION_CUENCA, WMS_NEUQUEN_LAYERS, sanitize_all_stored_facilities
+from services.dbsmartfleet_sync import (
+    add_dbsmartfleet_layer_to_map,
+    fetch_dbsmartfleet_vehicles,
+    filter_dbsmartfleet_vehicles,
+    is_dbsmartfleet_enabled,
+)
 from services.fleet_ui import (
     add_fleet_and_bases_layers_to_map,
     filter_fleet_and_facilities,
@@ -918,12 +925,26 @@ def procesar_busqueda():
                 "ok",
                 f"✅ Ubicación cargada en {nombre} ({operador}) · {gms_res}",
             )
+            track_sullapps_event(
+                "petromaps",
+                (st.session_state.get("_sullapps_sso_payload") or {}).get("username", ""),
+                "coord_search",
+                event_label=nombre,
+                meta={"operadora": operador, "source": "google_maps_link" if "http" in texto.lower() else "coords"},
+            )
         else:
             st.session_state.ultima_operadora = None
             st.session_state.ultimo_nombre_area = None
             st.session_state.busqueda_estado = (
                 "ok",
                 f"✅ Coordenadas cargadas: {gms_res} (fuera de áreas catastradas)",
+            )
+            track_sullapps_event(
+                "petromaps",
+                (st.session_state.get("_sullapps_sso_payload") or {}).get("username", ""),
+                "coord_search",
+                event_label=gms_res,
+                meta={"operadora": "", "source": "google_maps_link" if "http" in texto.lower() else "coords"},
             )
     else:
         st.session_state.punto_buscado = None
@@ -988,6 +1009,7 @@ def generar_imagen_mapa_png(
     es_modo_oscuro: bool = False,
     encuadre: str = "Cuenca completa",
     filter_provincias: list[str] | None = None,
+    dbsf_vehicles_export: list | None = None,
 ) -> bytes:
     """
     Renderiza el mapa estático en alta resolución (PNG) con colores base suaves por provincia,
@@ -1125,6 +1147,25 @@ def generar_imagen_mapa_png(
             marker="o",
             zorder=9,
         )
+
+    # 5B. Flota Sullair en Vivo (solo cuando el usuario tilda explícitamente uso interno en exportación)
+    if dbsf_vehicles_export:
+        for dv in dbsf_vehicles_export:
+            d_lon, d_lat = float(dv["lon"]), float(dv["lat"])
+            if xlim_min <= d_lon <= xlim_max and ylim_min <= d_lat <= ylim_max:
+                d_col = "#DC2626" if (dv.get("days_to_service") is not None and dv.get("days_to_service") <= 5) else ("#EA580C" if dv.get("service_alert") else ("#007A33" if dv.get("is_rented") else "#64748B"))
+                ax.scatter(d_lon, d_lat, color=d_col, edgecolors="#FFFFFF", s=55, marker="s", zorder=8)
+                if len(dbsf_vehicles_export) <= 25:
+                    ax.annotate(
+                        str(dv.get("local_id") or ""),
+                        xy=(d_lon, d_lat),
+                        xytext=(4, 3),
+                        textcoords="offset points",
+                        fontsize=6.5,
+                        fontweight="bold",
+                        color="#FFFFFF" if es_modo_oscuro else "#064E3B",
+                        zorder=9,
+                    )
 
     ax.set_title(
         "SULLAIR ARGENTINA — PetroMaps GIS | Cuenca Neuquina",
@@ -1614,7 +1655,91 @@ with st.sidebar:
             placeholder="Ningún subtipo seleccionado",
         )
 
-    # Bloque C: Capas de Referencia (Bases Sullair + WMS Neuquén)
+    # Bloque C: Flota Sullair en Vivo (dbSmartFleet — solo visible si el feature flag en Admin está ON)
+    dbsf_enabled = is_dbsmartfleet_enabled()
+    show_dbsf_live = False
+    dbsf_vehicles_all = []
+    dbsf_only_cuenca = True
+    dbsf_commercial_mode = "Todos"
+    dbsf_flt_clients = []
+    dbsf_flt_branches = []
+    dbsf_flt_models = []
+    dbsf_search_id = ""
+    if dbsf_enabled:
+        with st.expander("🚛 Flota Sullair (dbSmartFleet)", expanded=False):
+            show_dbsf_live = st.toggle(
+                "Mostrar Flota Sullair en Vivo",
+                value=False,
+                key="tog_dbsf_live",
+                help="Apagado por defecto para carga rápida. Activalo para ver la ubicación GPS de la flota Sullair.",
+            )
+            if show_dbsf_live:
+                _dbsf_res = fetch_dbsmartfleet_vehicles(
+                    gdf=gdf_completo,
+                    col_nombre=COL_NOMBRE,
+                    col_operadora=COL_OPERADORA,
+                    force_refresh=False,
+                )
+                dbsf_vehicles_all = _dbsf_res.get("vehicles") or []
+                if not _dbsf_res.get("ok"):
+                    if _dbsf_res.get("used_snapshot"):
+                        st.caption("⚠️ Sin conexión directa; mostrando último snapshot cacheado.")
+                    else:
+                        st.caption("⚠️ Sin datos disponibles de dbSmartFleet en este momento.")
+
+                dbsf_only_cuenca = st.checkbox(
+                    "Solo Cuenca Neuquina / Suc. Neuquén",
+                    value=True,
+                    key="chk_dbsf_only_cuenca",
+                )
+                dbsf_commercial_mode = st.radio(
+                    "Estado comercial:",
+                    options=["Solo Alquilados (ALQ / Facturando)", "Todos"],
+                    index=1,
+                    key="rad_dbsf_commercial",
+                )
+
+                _dbsf_cli_opts = sorted({str(v.get("client_description") or "").strip() for v in dbsf_vehicles_all if v.get("client_description")})
+                _dbsf_br_opts = sorted(
+                    {
+                        str(x).strip()
+                        for v in dbsf_vehicles_all
+                        for x in (v.get("branch_description"), v.get("department_description"))
+                        if x
+                    }
+                )
+                _dbsf_mod_opts = sorted(
+                    {
+                        f"{v.get('brand_description', '')} {v.get('model_name', '')}".strip()
+                        for v in dbsf_vehicles_all
+                        if v.get("brand_description") or v.get("model_name")
+                    }
+                )
+                dbsf_flt_clients = st.multiselect("Cliente:", options=_dbsf_cli_opts, default=[], placeholder="Todos los clientes", key="flt_dbsf_clients")
+                dbsf_flt_branches = st.multiselect("Sucursal / Departamento:", options=_dbsf_br_opts, default=[], placeholder="Todas las sucursales", key="flt_dbsf_branches")
+                dbsf_flt_models = st.multiselect("Marca / Modelo:", options=_dbsf_mod_opts, default=[], placeholder="Todos los modelos", key="flt_dbsf_models")
+
+                dbsf_search_id = st.text_input(
+                    "Buscar por Interno:",
+                    value="",
+                    placeholder="Ej. E062122",
+                    key="inp_dbsf_local_id",
+                ).strip()
+                if dbsf_search_id and dbsf_vehicles_all:
+                    _match_eq = next(
+                        (v for v in dbsf_vehicles_all if dbsf_search_id.lower() in str(v.get("local_id") or "").lower()),
+                        None,
+                    )
+                    if _match_eq and st.button(f"📍 Ir a {_match_eq['local_id']}", key="btn_dbsf_jump", use_container_width=True):
+                        st.session_state._skip_viewport_sync = True
+                        st.session_state.map_center = [float(_match_eq["lat"]), float(_match_eq["lon"])]
+                        st.session_state.map_zoom = 14
+                        st.session_state.ultimas_coordenadas = (float(_match_eq["lat"]), float(_match_eq["lon"]))
+                        st.session_state.ultima_operadora = _match_eq.get("operadora_detectada") or _match_eq.get("client_description") or "Sullair Argentina"
+                        st.session_state.ultimo_nombre_area = f"{_match_eq['local_id']} ({_match_eq.get('yacimiento_detectado') or _match_eq.get('zone_description') or 'GPS'})"
+                        st.rerun()
+
+    # Bloque D: Capas de Referencia (Bases Sullair + WMS Neuquén)
     active_wms_layers = []
     with st.expander("Capas de Referencia", expanded=False):
         show_sullair_bases = st.toggle("🏢 Bases Sullair — Cuenca Neuquina", value=True, key="tog_sullair_bases")
@@ -1627,7 +1752,7 @@ with st.sidebar:
 
     # Botón discreto para limpiar filtros
     if st.button("↺ Limpiar filtros", key="btn_reset_filters_only", use_container_width=True):
-        for k_clr in ["flt_provincias", "flt_fleet_empresas", "flt_fleet_yacs", "flt_fleet_familias"]:
+        for k_clr in ["flt_provincias", "flt_fleet_empresas", "flt_fleet_yacs", "flt_fleet_familias", "flt_dbsf_clients", "flt_dbsf_branches", "flt_dbsf_models"]:
             st.session_state[k_clr] = []
         st.session_state["pm_fixed_subtypes_sel"] = list(FIXED_FACILITY_TYPES)
         st.session_state["tog_mobile_fleet"] = True
@@ -1637,6 +1762,10 @@ with st.sidebar:
         st.session_state["tog_show_inactive"] = False
         st.session_state["tog_sullair_bases"] = True
         st.session_state["tog_sullair_nacional"] = False
+        if "tog_dbsf_live" in st.session_state:
+            st.session_state["tog_dbsf_live"] = False
+        if "inp_dbsf_local_id" in st.session_state:
+            st.session_state["inp_dbsf_local_id"] = ""
         st.session_state.map_center = CENTRO_DEFECTO
         st.session_state.map_zoom = 7
         st.session_state._skip_viewport_sync = True
@@ -1880,6 +2009,26 @@ if st.session_state.punto_buscado:
         icon=folium.Icon(color="red", icon="info-sign"),
     ).add_to(mapa)
 
+# Snapshot HTML sin Flota Sullair (dbSmartFleet) para proteger reportes compartidos externamente
+_html_public_bytes = None
+filtered_dbsf = []
+if dbsf_enabled and show_dbsf_live and dbsf_vehicles_all:
+    filtered_dbsf = filter_dbsmartfleet_vehicles(
+        dbsf_vehicles_all,
+        only_cuenca=dbsf_only_cuenca,
+        commercial_mode=dbsf_commercial_mode,
+        filter_clients=dbsf_flt_clients or None,
+        filter_branches=dbsf_flt_branches or None,
+        filter_models=dbsf_flt_models or None,
+        search_local_id=dbsf_search_id,
+        filter_operadoras=flt_empresas or None,
+        filter_yacimientos=flt_yacimientos or None,
+        filter_provincias=flt_provincias or None,
+    )
+    if filtered_dbsf:
+        _html_public_bytes = mapa.get_root().render().encode("utf-8")
+        add_dbsmartfleet_layer_to_map(mapa, filtered_dbsf, show=True)
+
 
 def _render_selection_legend_strip(legend_items: list[tuple[str, str]]) -> None:
     if not legend_items:
@@ -1912,6 +2061,15 @@ def _open_export_modal():
         key="modal_encuadre_export",
     )
 
+    include_dbsf_export = False
+    if dbsf_enabled and filtered_dbsf:
+        include_dbsf_export = st.checkbox(
+            f"Incluir Flota Sullair (solo uso interno · {len(filtered_dbsf)} equipos)",
+            value=False,
+            key="modal_chk_include_dbsf",
+            help="Desactivado por defecto para no exponer internos ni clientes en reportes externos.",
+        )
+
     filas_exp = obtener_filas_exportacion(auto_area_colors=auto_area_colors)
     png_bytes = generar_imagen_mapa_png(
         gdf=gdf_completo,
@@ -1922,6 +2080,7 @@ def _open_export_modal():
         es_modo_oscuro=es_modo_oscuro,
         encuadre=encuadre_modal,
         filter_provincias=flt_provincias or None,
+        dbsf_vehicles_export=(filtered_dbsf if include_dbsf_export else None),
     )
     pdf_bytes = generar_reporte_mapa_pdf(
         png_bytes=png_bytes,
@@ -1932,6 +2091,7 @@ def _open_export_modal():
         f"Flota en Campo: {len(filtered_equipment)} · "
         f"Infraestructura Fija: {len(filtered_facilities)} · "
         f"Áreas visibles: {len(gdf_mapa_visible)}"
+        + (f" · Flota Sullair (interno): {len(filtered_dbsf)}" if include_dbsf_export else "")
     )
     printable_html = generar_html_vista_imprimible(
         png_bytes=png_bytes,
@@ -1939,7 +2099,10 @@ def _open_export_modal():
         auto_legend=auto_legend,
         resumen_texto=resumen_str,
     )
-    html_interactive_bytes = mapa.get_root().render().encode("utf-8")
+    if include_dbsf_export or _html_public_bytes is None:
+        html_interactive_bytes = mapa.get_root().render().encode("utf-8")
+    else:
+        html_interactive_bytes = _html_public_bytes
 
     st.caption(resumen_str)
     st.image(png_bytes, use_container_width=True)
@@ -1984,6 +2147,11 @@ def _open_export_modal():
     )
     csv_bytes = df_exp.to_csv(index=False).encode("utf-8-sig")
 
+    _ev_user = (st.session_state.get("_sullapps_sso_payload") or {}).get("username", "")
+
+    def _log_export(fmt: str):
+        track_sullapps_event("petromaps", _ev_user, "export_report", event_label=fmt.upper(), meta={"format": fmt})
+
     c_d1, c_d2, c_d3, c_d4 = st.columns(4)
     with c_d1:
         st.download_button(
@@ -1994,6 +2162,8 @@ def _open_export_modal():
             use_container_width=True,
             type="primary",
             key="modal_dl_pdf",
+            on_click=_log_export,
+            args=("pdf",),
         )
     with c_d2:
         st.download_button(
@@ -2003,6 +2173,8 @@ def _open_export_modal():
             mime="image/png",
             use_container_width=True,
             key="modal_dl_png",
+            on_click=_log_export,
+            args=("png",),
         )
     with c_d3:
         st.download_button(
@@ -2012,6 +2184,8 @@ def _open_export_modal():
             mime="text/html",
             use_container_width=True,
             key="modal_dl_html",
+            on_click=_log_export,
+            args=("html",),
         )
     with c_d4:
         st.download_button(
@@ -2021,6 +2195,8 @@ def _open_export_modal():
             mime="text/csv",
             use_container_width=True,
             key="modal_dl_csv",
+            on_click=_log_export,
+            args=("csv",),
         )
 
 
@@ -2123,6 +2299,7 @@ render_header_summary_popovers(
     filtered_facilities=filtered_facilities,
     total_areas_activas=len(gdf_mapa_visible),
     areas_pintadas_count=len(auto_area_colors),
+    dbsmartfleet_vehicles=filtered_dbsf if (dbsf_enabled and show_dbsf_live) else None,
 )
 
 _nav_options = [
