@@ -604,8 +604,7 @@ def add_dbsmartfleet_layer_to_map(
     cluster = MarkerCluster(
         name=layer_name,
         show=show,
-        disableClusteringAtZoom=12,
-        options={"maxClusterRadius": 45},
+        options={"disableClusteringAtZoom": 12, "maxClusterRadius": 45},
     )
     for v in vehicles:
         color_hex = _dbsf_pin_color(v)
@@ -614,6 +613,6 @@ def add_dbsmartfleet_layer_to_map(
             location=[float(v["lat"]), float(v["lon"])],
             icon=icon,
             tooltip=folium.Tooltip(_build_dbsf_short_tooltip(v), sticky=False),
-            popup=folium.Popup(_build_dbsf_popup_html(v), max_width=340, lazy=True),
+            popup=folium.Popup(_build_dbsf_popup_html(v), max_width=340),
         ).add_to(cluster)
     cluster.add_to(mapa)

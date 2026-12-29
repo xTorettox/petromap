@@ -263,20 +263,23 @@ def render_header_summary_popovers(
     dbsmartfleet_vehicles: Optional[List[Dict[str, Any]]] = None,
 ) -> None:
     """
-    Renderiza los 3 indicadores limpios y desglosables del header (sin ícono de tractor):
-    1. Flota en Campo (por tipo de equipo + origen Manual vs H&P + Flota Sullair GPS aparte si está activa)
-    2. Infraestructura Fija (por subtipo + origen Manual vs Neuquén GIS vs Nación)
-    3. Áreas (activas y destacadas)
+    Renderiza los indicadores limpios y desglosables del header:
+    - 3 columnas cuando Flota Sullair está apagada/deshabilitada:
+      1. Equipos activos registrados
+      2. Infraestructura Fija
+      3. Áreas
+    - 4 columnas cuando Flota Sullair (dbSmartFleet) está activa, sumando su popover dedicado.
     """
-    c_b1, c_b2, c_b3 = st.columns(3)
-    dbsf_list = dbsmartfleet_vehicles or []
+    has_dbsf_col = dbsmartfleet_vehicles is not None
+    if has_dbsf_col:
+        c_b1, c_dbsf, c_b2, c_b3 = st.columns(4)
+    else:
+        c_b1, c_b2, c_b3 = st.columns(3)
+        c_dbsf = None
 
-    # 1. FLOTA EN CAMPO
+    # 1. EQUIPOS ACTIVOS REGISTRADOS
     with c_b1:
-        _flota_label = f"Flota en Campo: {len(filtered_equipment)}"
-        if dbsf_list:
-            _flota_label += f" (+{len(dbsf_list)} Sullair)"
-        with st.popover(_flota_label, use_container_width=True):
+        with st.popover(f"Equipos activos registrados: {len(filtered_equipment)}", use_container_width=True):
             st.markdown("**Desglose por tipo de equipo móvil**")
             if not filtered_equipment:
                 st.caption("Sin equipos móviles visibles con los filtros actuales.")
@@ -298,15 +301,51 @@ def render_header_summary_popovers(
                 for k, v in by_src.items():
                     if v > 0:
                         st.markdown(f"- {k}: **{v}**")
-            if dbsf_list:
-                n_alq = sum(1 for v in dbsf_list if v.get("is_rented"))
-                n_alr = sum(1 for v in dbsf_list if v.get("service_alert"))
-                st.markdown("---")
-                st.markdown(f"**Flota Sullair GPS (dbSmartFleet): {len(dbsf_list)}**")
-                st.markdown(f"- Alquilados (ALQ / Facturando): **{n_alq}**")
-                st.markdown(f"- Disponibles / Otros: **{len(dbsf_list) - n_alq}**")
-                if n_alr > 0:
-                    st.markdown(f"- Próximo service / Alerta: **{n_alr}**")
+
+    # 1B. FLOTA SULLAIR (DEDICADO CUANDO ESTÁ ACTIVA)
+    if has_dbsf_col and c_dbsf is not None:
+        dbsf_list = dbsmartfleet_vehicles or []
+        with c_dbsf:
+            with st.popover(f"Flota Sullair: {len(dbsf_list)}", use_container_width=True):
+                st.markdown("**Flota Sullair en Vivo (dbSmartFleet)**")
+                if not dbsf_list:
+                    st.caption("Sin equipos Sullair visibles con los filtros actuales.")
+                else:
+                    n_alq = sum(1 for v in dbsf_list if v.get("is_rented"))
+                    n_disp = len(dbsf_list) - n_alq
+                    n_on = sum(1 for v in dbsf_list if v.get("engine_on"))
+                    n_off = len(dbsf_list) - n_on
+                    n_alr = sum(1 for v in dbsf_list if v.get("service_alert"))
+
+                    st.markdown("**Estado comercial**")
+                    st.markdown(f"- Alquilados / Facturando: **{n_alq}**")
+                    st.markdown(f"- Disponibles / Base: **{n_disp}**")
+
+                    st.markdown("---")
+                    st.markdown("**Estado operativo**")
+                    st.markdown(f"- Motor ON: **{n_on}** · Motor OFF: **{n_off}**")
+                    st.markdown(f"- Con alerta de service: **{n_alr}**")
+
+                    by_cli: Dict[str, int] = {}
+                    by_mod: Dict[str, int] = {}
+                    for v in dbsf_list:
+                        cli_v = str(v.get("client_description") or "").strip()
+                        if cli_v:
+                            by_cli[cli_v] = by_cli.get(cli_v, 0) + 1
+                        mod_v = f"{v.get('brand_description', '')} {v.get('model_name', '')}".strip()
+                        if mod_v:
+                            by_mod[mod_v] = by_mod.get(mod_v, 0) + 1
+
+                    if by_cli:
+                        st.markdown("---")
+                        st.markdown("**Top clientes en vista**")
+                        for k, cnt in sorted(by_cli.items(), key=lambda x: (-x[1], x[0]))[:5]:
+                            st.markdown(f"- {k}: **{cnt}**")
+                    if by_mod:
+                        st.markdown("---")
+                        st.markdown("**Top marcas / modelos**")
+                        for k, cnt in sorted(by_mod.items(), key=lambda x: (-x[1], x[0]))[:5]:
+                            st.markdown(f"- {k}: **{cnt}**")
 
     # 2. INFRAESTRUCTURA FIJA
     with c_b2:
@@ -362,6 +401,7 @@ def add_fleet_and_bases_layers_to_map(
     show_warehouses: bool = True,
     active_wms_layers: Optional[List[str]] = None,
     layer_control_collapsed: bool = True,
+    add_layer_control: bool = True,
 ) -> None:
     """
     Agrega al mapa Folium:
@@ -689,7 +729,8 @@ def add_fleet_and_bases_layers_to_map(
             attr="Subsecretaría de Hidrocarburos de Neuquén",
         ).add_to(mapa)
 
-    folium.LayerControl(position="topright", collapsed=layer_control_collapsed).add_to(mapa)
+    if add_layer_control:
+        folium.LayerControl(position="topright", collapsed=layer_control_collapsed).add_to(mapa)
 
 
 def find_pin_by_coords(
