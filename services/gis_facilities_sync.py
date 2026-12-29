@@ -18,6 +18,7 @@ from __future__ import annotations
 import csv
 import io
 import json
+import os
 import re
 import tempfile
 import xml.etree.ElementTree as ET
@@ -28,6 +29,7 @@ from typing import Any, Dict, List, Optional, Tuple
 import requests
 
 from .fleet_store import (
+    _DATA_DIR,
     _FILE_FIXED_FACILITIES,
     _sb_config,
     _slugify,
@@ -45,6 +47,54 @@ from .geo_helpers import (
 WFS_NEUQUEN_URL = "https://hidrocarburos.energianeuquen.gob.ar/geoserver/wfs"
 WMS_NEUQUEN_URL = "https://hidrocarburos.energianeuquen.gob.ar/geoserver/wms"
 WFS_NACION_URL = "https://sig.energia.gob.ar/wfsenergia"
+
+FILE_AREAS_NACION_CUENCA = os.path.join(_DATA_DIR, "areas_nacion_cuenca.geojson")
+
+NACION_CONCESIONES_DIRECT_ZIP_URL = (
+    "https://datos.energia.gob.ar/dataset/fd3fa993-4a5b-4a0a-a529-a22e8e2695ba/"
+    "resource/2d3785d9-e93b-4c35-8a83-dc65210bab84/download/"
+    "produccion_hidrocarburos_concesiones_de_explotacion_616.zip"
+)
+
+
+def _decode_bytes_safe(raw: bytes) -> str:
+    """Decodifica bytes priorizando UTF-8 (con BOM) y fallback cp1252 / latin-1."""
+    for enc in ("utf-8-sig", "utf-8", "cp1252", "latin-1"):
+        try:
+            return raw.decode(enc)
+        except UnicodeDecodeError:
+            continue
+    return raw.decode("utf-8", errors="replace")
+
+
+def sanear_texto(texto: Any) -> str:
+    """
+    Repara errores de codificación (mojibake como 'AmpliaciÃ³n', 'AlmacÃ©n', 'NeuquÃ©n')
+    y normaliza espacios sobrantes de forma segura e idempotente.
+    """
+    if texto is None:
+        return ""
+    s = str(texto).strip()
+    if not s or s.lower() in ("nan", "none", "null"):
+        return ""
+    # Intentar reparar mojibake UTF-8 interpretado como Latin-1/CP1252 (hasta 2 pasadas si hubo doble-encoding)
+    for _ in range(2):
+        if any(marker in s for marker in ("Ã", "Â", "ð", "â€")):
+            try:
+                fixed = s.encode("latin1").decode("utf-8")
+                if fixed and fixed != s:
+                    s = fixed
+                    continue
+            except (UnicodeEncodeError, UnicodeDecodeError):
+                try:
+                    fixed = s.encode("cp1252").decode("utf-8")
+                    if fixed and fixed != s:
+                        s = fixed
+                        continue
+                except (UnicodeEncodeError, UnicodeDecodeError):
+                    pass
+        break
+    return re.sub(r"\s+", " ", s).strip()
 
 CKAN_SEARCH_URLS = [
     ("https://datos.gob.ar/api/3/action/package_search", "Instalaciones Res 319 Caracteristicos"),
@@ -173,11 +223,11 @@ def _parse_nacion_csv_text(csv_text: str, source_tag: str = "ckan_nacion") -> Li
         if cuenca and "neuqu" not in cuenca:
             continue
 
-        raw_tipo = str(row.get("tipo") or row.get("TIPO") or row.get("tipo_instalacion") or "").strip()
-        desc = str(row.get("descpc") or row.get("descripcion") or row.get("DESCRIPCION") or "").strip()
-        npc = str(row.get("npc") or row.get("nombre") or row.get("NOMBRE") or "").strip()
-        empresa = str(row.get("empresa_informante") or row.get("operador") or row.get("OPERADOR") or row.get("empresa") or "").strip()
-        area = str(row.get("yacimiento") or row.get("YACIMIENTO") or row.get("area") or row.get("AREA") or "").strip()
+        raw_tipo = sanear_texto(row.get("tipo") or row.get("TIPO") or row.get("tipo_instalacion") or "")
+        desc = sanear_texto(row.get("descpc") or row.get("descripcion") or row.get("DESCRIPCION") or "")
+        npc = sanear_texto(row.get("npc") or row.get("nombre") or row.get("NOMBRE") or "")
+        empresa = sanear_texto(row.get("empresa_informante") or row.get("operador") or row.get("OPERADOR") or row.get("empresa") or "")
+        area = sanear_texto(row.get("yacimiento") or row.get("YACIMIENTO") or row.get("area") or row.get("AREA") or "")
 
         # Descartar puntos menores de traza (válvulas, mojones, cruces, postes, etc.)
         check_skip = _strip_accents_lower(f"{raw_tipo} {desc} {npc}")
@@ -227,7 +277,7 @@ def fetch_wfs_neuquen(timeout: int = 20) -> Tuple[List[Dict[str, Any]], Dict[str
     try:
         resp = requests.get(WFS_NEUQUEN_URL, params=params_json, headers=headers, timeout=timeout)
         resp.raise_for_status()
-        data = resp.json()
+        data = json.loads(_decode_bytes_safe(resp.content))
         features = data.get("features") or []
         for idx, feat in enumerate(features):
             props = feat.get("properties") or {}
@@ -237,15 +287,15 @@ def fetch_wfs_neuquen(timeout: int = 20) -> Tuple[List[Dict[str, Any]], Dict[str
             lat, lon = pt
             if not _in_cuenca_neuquina(lat, lon):
                 continue
-            nombre = str(props.get("NOMBRE") or props.get("INSTALACIO") or props.get("Nombre") or "").strip()
+            nombre = sanear_texto(props.get("NOMBRE") or props.get("INSTALACIO") or props.get("Nombre") or "")
             if not nombre:
                 continue
-            raw_tipo = str(props.get("TIPO_INST") or props.get("Tipo instalación") or props.get("INSTALACIO") or "").strip()
-            operador = str(props.get("OPERADOR_I") or props.get("Operador") or "").strip()
-            area = str(props.get("AREA") or "").strip()
-            estado = str(props.get("ESTADO") or "").strip()
-            obs = str(props.get("OBSERVACIO") or "").strip()
-            ext_id = str(props.get("ID_INST") or props.get("ID_NQN") or feat.get("id") or f"nqn_{idx}").strip()
+            raw_tipo = sanear_texto(props.get("TIPO_INST") or props.get("Tipo instalación") or props.get("INSTALACIO") or "")
+            operador = sanear_texto(props.get("OPERADOR_I") or props.get("Operador") or "")
+            area = sanear_texto(props.get("AREA") or "")
+            estado = sanear_texto(props.get("ESTADO") or "")
+            obs = sanear_texto(props.get("OBSERVACIO") or "")
+            ext_id = sanear_texto(props.get("ID_INST") or props.get("ID_NQN") or feat.get("id") or f"nqn_{idx}")
 
             det_parts = [p for p in [raw_tipo, f"Estado GIS: {estado}" if estado else "", obs] if p]
             raw_items.append(
@@ -267,7 +317,7 @@ def fetch_wfs_neuquen(timeout: int = 20) -> Tuple[List[Dict[str, Any]], Dict[str
         params_csv = dict(params_json, outputFormat="csv")
         resp = requests.get(WFS_NEUQUEN_URL, params=params_csv, headers=headers, timeout=timeout)
         resp.raise_for_status()
-        reader = csv.DictReader(io.StringIO(resp.text))
+        reader = csv.DictReader(io.StringIO(_decode_bytes_safe(resp.content), newline=""))
         for idx, row in enumerate(reader):
             pt = _extract_point_lat_lon(None, row)
             if not pt:
@@ -275,14 +325,14 @@ def fetch_wfs_neuquen(timeout: int = 20) -> Tuple[List[Dict[str, Any]], Dict[str
             lat, lon = pt
             if not _in_cuenca_neuquina(lat, lon):
                 continue
-            nombre = str(row.get("NOMBRE") or row.get("INSTALACIO") or "").strip()
+            nombre = sanear_texto(row.get("NOMBRE") or row.get("INSTALACIO") or "")
             if not nombre:
                 continue
-            raw_tipo = str(row.get("TIPO_INST") or "").strip()
-            operador = str(row.get("OPERADOR_I") or "").strip()
-            area = str(row.get("AREA") or "").strip()
-            estado = str(row.get("ESTADO") or "").strip()
-            ext_id = str(row.get("ID_INST") or row.get("ID_NQN") or f"nqn_csv_{idx}").strip()
+            raw_tipo = sanear_texto(row.get("TIPO_INST") or "")
+            operador = sanear_texto(row.get("OPERADOR_I") or "")
+            area = sanear_texto(row.get("AREA") or "")
+            estado = sanear_texto(row.get("ESTADO") or "")
+            ext_id = sanear_texto(row.get("ID_INST") or row.get("ID_NQN") or f"nqn_csv_{idx}")
             raw_items.append(
                 {
                     "external_id": f"nqn:{ext_id}",
@@ -352,7 +402,7 @@ def fetch_ckan_nacion(timeout: int = 30) -> Tuple[List[Dict[str, Any]], Dict[str
             ),
         }
 
-    csv_text = resp.content.decode("utf-8-sig", errors="replace")
+    csv_text = _decode_bytes_safe(resp.content)
     items = _parse_nacion_csv_text(csv_text, source_tag="ckan_nacion")
     return items, {
         "ok": True,
@@ -586,7 +636,7 @@ def import_nacion_facilities_from_file(file_bytes: bytes, filename: str) -> Dict
                         }
                     )
         else:
-            csv_text = file_bytes.decode("utf-8-sig", errors="replace")
+            csv_text = _decode_bytes_safe(file_bytes)
             items = _parse_nacion_csv_text(csv_text, source_tag="ckan_nacion")
     except Exception as exc:
         return {"ok": False, "error": f"Error leyendo archivo de Nación: {exc}"}
@@ -596,3 +646,166 @@ def import_nacion_facilities_from_file(file_bytes: bytes, filename: str) -> Dict
         {"ckan_nacion": {"ok": True, "fetched": len(items), "dataset": f"Carga manual ({filename})", "error": ""}},
         now_iso,
     )
+
+
+def sanitize_all_stored_facilities() -> Dict[str, int]:
+    """
+    Repara mojibake (tildes/eñes rotas como 'Ã³', 'Ã©') en todos los registros ya
+    almacenados en `pm_fixed_facilities` (JSON local y Supabase).
+    """
+    all_fac = load_fixed_facilities()
+    dirty: List[Dict[str, Any]] = []
+    text_fields = ("nombre", "tipo", "empresa", "operadora", "yacimiento", "detalles", "autor")
+
+    for fac in all_fac:
+        changed = False
+        for fld in text_fields:
+            orig = str(fac.get(fld) or "")
+            cleaned = sanear_texto(orig)
+            if cleaned != orig:
+                fac[fld] = cleaned
+                changed = True
+        if changed:
+            fac["tipo"] = classify_fixed_facility_type(fac.get("nombre", ""), fac.get("detalles", ""), fac.get("tipo", ""))
+            dirty.append(fac)
+
+    if dirty:
+        _write_local_json(_FILE_FIXED_FACILITIES, all_fac)
+        sb_url, sb_headers = _sb_config()
+        if sb_url and sb_headers:
+            for i in range(0, len(dirty), 100):
+                chunk = dirty[i : i + 100]
+                try:
+                    r_sb = requests.post(f"{sb_url}/rest/v1/pm_fixed_facilities?on_conflict=id", headers=sb_headers, json=chunk, timeout=15)
+                    if r_sb.status_code >= 400:
+                        compat = [
+                            {k: v for k, v in r.items() if k not in ("autor_avatar", "autor_color", "extras", "suggestions", "coordenadas_gms", "fuente_datos", "external_id", "ultima_sincronizacion")}
+                            for r in chunk
+                        ]
+                        requests.post(f"{sb_url}/rest/v1/pm_fixed_facilities?on_conflict=id", headers=sb_headers, json=compat, timeout=15)
+                except Exception:
+                    pass
+    return {"checked": len(all_fac), "fixed": len(dirty)}
+
+
+def _normalize_provincia_name(raw_prov: str, lat: float, lon: float) -> str:
+    p = _strip_accents_lower(sanear_texto(raw_prov))
+    if "rio negro" in p:
+        return "Río Negro"
+    if "pampa" in p:
+        return "La Pampa"
+    if "mendoza" in p:
+        return "Mendoza"
+    if "neuqu" in p:
+        return "Neuquén"
+    # Inferencia geográfica aproximada si el atributo provincia viene vacío
+    if lat > -37.25:
+        return "Mendoza" if lon < -68.4 else "La Pampa"
+    if lon > -68.05 and lat < -37.5:
+        return "Río Negro"
+    return "Neuquén"
+
+
+def sync_national_areas_cuenca_neuquina(file_bytes: Optional[bytes] = None, timeout: int = 45) -> Dict[str, Any]:
+    """
+    Descarga (o procesa desde archivo ZIP subido) la capa nacional de Concesiones de Explotación
+    de la Secretaría de Energía, filtra a la Cuenca Neuquina (Río Negro, La Pampa y Sur de Mendoza)
+    y guarda `data/areas_nacion_cuenca.geojson` para complementar el shapefile provincial de Neuquén.
+    """
+    import geopandas as gpd
+
+    raw_zip = file_bytes
+    used_url = ""
+    if raw_zip is None:
+        headers = {"User-Agent": "PetroMaps-SullApps-GISSync/2.0"}
+        zip_url = ""
+        try:
+            r = requests.get(
+                "https://datos.gob.ar/api/3/action/package_search",
+                params={"q": "concesiones explotacion hidrocarburos", "rows": 5},
+                headers=headers,
+                timeout=18,
+            )
+            r.raise_for_status()
+            for p in (r.json().get("result") or {}).get("results") or []:
+                for res in p.get("resources") or []:
+                    fmt = str(res.get("format") or "").upper()
+                    url = str(res.get("url") or "").strip()
+                    if url and (fmt == "SHP" or url.lower().endswith(".zip")):
+                        zip_url = url
+                        break
+                if zip_url:
+                    break
+        except Exception:
+            pass
+        if not zip_url:
+            zip_url = NACION_CONCESIONES_DIRECT_ZIP_URL
+        used_url = zip_url
+        try:
+            resp = requests.get(zip_url, headers=headers, timeout=timeout)
+            resp.raise_for_status()
+            raw_zip = resp.content
+        except Exception as exc:
+            return {"ok": False, "count": 0, "error": f"No se pudo descargar concesiones nacionales: {exc}"}
+
+    try:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            with zipfile.ZipFile(io.BytesIO(raw_zip)) as zf:
+                zf.extractall(tmpdir)
+            shp_path = ""
+            for root_d, _, files in os.walk(tmpdir):
+                for fn in files:
+                    if fn.lower().endswith(".shp"):
+                        shp_path = os.path.join(root_d, fn)
+                        break
+            if not shp_path:
+                return {"ok": False, "count": 0, "error": "El archivo ZIP no contiene un .shp válido."}
+
+            gdf = gpd.read_file(shp_path)
+            if gdf.crs and gdf.crs.to_epsg() != 4326:
+                gdf = gdf.to_crs(epsg=4326)
+
+            cols_low = {c.lower(): c for c in gdf.columns}
+            col_nom = next((cols_low[k] for k in ("nombre_de_", "nombre_area", "nombre", "area", "yacimiento", "concesion") if k in cols_low), None)
+            col_op = next((cols_low[k] for k in ("empresa_op", "operador", "empresa_in", "empresa", "operadora") if k in cols_low), None)
+            col_prov = next((cols_low[k] for k in ("provincia", "prov", "jurisdicci") if k in cols_low), None)
+            col_cuenca = next((cols_low[k] for k in ("cuenca", "cuenca_sed") if k in cols_low), None)
+
+            kept_rows = []
+            for _, row in gdf.iterrows():
+                geom = row.geometry
+                if geom is None or geom.is_empty:
+                    continue
+                c_pt = geom.centroid
+                lat, lon = float(c_pt.y), float(c_pt.x)
+                if not _in_cuenca_neuquina(lat, lon):
+                    continue
+                cuenca_s = _strip_accents_lower(sanear_texto(row.get(col_cuenca) if col_cuenca else ""))
+                if cuenca_s and "neuqu" not in cuenca_s:
+                    continue
+                prov_norm = _normalize_provincia_name(str(row.get(col_prov) if col_prov else ""), lat, lon)
+                # Priorizar polígonos provinciales dentro de Neuquén (evitar duplicar áreas de NQN)
+                if prov_norm == "Neuquén":
+                    continue
+                nom = sanear_texto(row.get(col_nom) if col_nom else "") or "Área s/n"
+                op = sanear_texto(row.get(col_op) if col_op else "") or "Sin operadora"
+                kept_rows.append(
+                    {
+                        "nombre": nom,
+                        "operador": op,
+                        "provincia": prov_norm,
+                        "fuente_area": "nacion_ckan",
+                        "geometry": geom,
+                    }
+                )
+
+            if not kept_rows:
+                return {"ok": False, "count": 0, "error": "No se encontraron polígonos de Río Negro, La Pampa o Mendoza en el archivo."}
+
+            out_gdf = gpd.GeoDataFrame(kept_rows, crs="EPSG:4326")
+            os.makedirs(_DATA_DIR, exist_ok=True)
+            out_gdf.to_file(FILE_AREAS_NACION_CUENCA, driver="GeoJSON")
+            by_prov = out_gdf["provincia"].value_counts().to_dict()
+            return {"ok": True, "count": len(out_gdf), "by_provincia": by_prov, "source": used_url or "archivo_manual", "error": ""}
+    except Exception as exc:
+        return {"ok": False, "count": 0, "error": f"Error procesando shapefile nacional: {exc}"}

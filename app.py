@@ -45,10 +45,16 @@ from sullapps_ui import (
     render_sullapps_portal_notice,
 )
 
-from services.fleet_store import load_equipment, load_fixed_facilities, load_sync_meta, migrate_and_classify_fixed_facilities
+from services.fleet_store import (
+    load_all_sullair_bases,
+    load_equipment,
+    load_fixed_facilities,
+    load_sync_meta,
+    migrate_and_classify_fixed_facilities,
+)
 from services.hp_kml_sync import sync_hp_kml_to_store
 from services.geo_helpers import FAMILY_NAMES, FIXED_FACILITY_TYPES, MOBILE_FAMILY_NAMES, compute_staleness_alerts
-from services.gis_facilities_sync import WMS_NEUQUEN_LAYERS
+from services.gis_facilities_sync import FILE_AREAS_NACION_CUENCA, WMS_NEUQUEN_LAYERS, sanitize_all_stored_facilities
 from services.fleet_ui import (
     add_fleet_and_bases_layers_to_map,
     filter_fleet_and_facilities,
@@ -58,7 +64,6 @@ from services.fleet_ui import (
     render_collaborative_tab,
     render_header_summary_popovers,
     render_icon_legend_strip,
-    render_interactive_family_bar,
     render_selected_pin_panel,
 )
 
@@ -250,7 +255,7 @@ COL_NOMBRE = "nombre"
 COL_OPERADORA = "operador"
 RUTA_PUNTOS_FIJOS = "data/puntos_fijos.json"
 
-# Paleta de colores corporativa / ejecutiva (tonos sobrios, profesionales y no chillones)
+# Paleta de colores calibrados para diferenciación automática de operadoras / yacimientos
 PALETA_PROFESIONAL = {
     "Azul Petróleo (#2B5B84)": "#2B5B84",
     "Verde Sullair (#1B7A43)": "#1B7A43",
@@ -260,6 +265,18 @@ PALETA_PROFESIONAL = {
     "Turquesa Austral (#237482)": "#237482",
     "Verde Salvia (#4E7A6B)": "#4E7A6B",
     "Gris Grafito (#4A5568)": "#4A5568",
+}
+
+SELECTION_COLORS = [
+    "#10B981", "#F59E0B", "#EF4444", "#3B82F6", "#8B5CF6", "#EC4899",
+    "#14B8A6", "#F97316", "#06B6D4", "#84CC16", "#E11D48", "#6366F1",
+]
+
+PROVINCE_BASE_COLORS = {
+    "Neuquén": {"fill": "#64748B", "border": "#94A3B8"},
+    "Río Negro": {"fill": "#4D7C6F", "border": "#6EE7B7"},
+    "Mendoza": {"fill": "#8C6D46", "border": "#D6B588"},
+    "La Pampa": {"fill": "#6B5B8A", "border": "#A78BFA"},
 }
 
 # Puntos fijos predeterminados (Bases Sullair)
@@ -585,6 +602,22 @@ def cargar_datos():
     ruta_archivo = "data/areas_hidrocarburiferas.shp"
     gdf = gpd.read_file(ruta_archivo)
     gdf = gdf.to_crs(epsg=4326)
+    gdf["provincia"] = "Neuquén"
+
+    # Integrar áreas nacionales de la Cuenca Neuquina fuera de Neuquén (Río Negro, La Pampa, Mendoza)
+    if os.path.exists(FILE_AREAS_NACION_CUENCA):
+        try:
+            gdf_nac = gpd.read_file(FILE_AREAS_NACION_CUENCA)
+            if gdf_nac.crs and gdf_nac.crs.to_epsg() != 4326:
+                gdf_nac = gdf_nac.to_crs(epsg=4326)
+            if not gdf_nac.empty:
+                for req_c in (COL_NOMBRE, COL_OPERADORA, "provincia"):
+                    if req_c not in gdf_nac.columns:
+                        gdf_nac[req_c] = ""
+                gdf = pd.concat([gdf, gdf_nac[[COL_NOMBRE, COL_OPERADORA, "provincia", "geometry"]]], ignore_index=True)
+                gdf = gpd.GeoDataFrame(gdf, geometry="geometry", crs="EPSG:4326")
+        except Exception:
+            pass
 
     gdf = gdf[gdf.geometry.notnull() & ~gdf.geometry.is_empty].copy()
     try:
@@ -609,10 +642,12 @@ def cargar_datos():
     for _, row in gdf.iterrows():
         nombre = str(row[COL_NOMBRE])
         operador = str(row[COL_OPERADORA]) if pd.notna(row[COL_OPERADORA]) else "Sin operadora"
+        prov = str(row.get("provincia", "Neuquén")) if pd.notna(row.get("provincia", "Neuquén")) else "Neuquén"
         lat = row["lat_centro"] if pd.notna(row["lat_centro"]) else None
         lon = row["lon_centro"] if pd.notna(row["lon_centro"]) else None
         lookup_areas[nombre] = {
             "operador": operador,
+            "provincia": prov,
             "lat": float(lat) if lat is not None else None,
             "lon": float(lon) if lon is not None else None,
             "gms": decimal_a_gms(lat, lon) if (lat is not None and lon is not None) else "",
@@ -632,7 +667,7 @@ def cargar_datos():
 
 try:
     gdf_simplificado, gdf_completo, lookup_areas, CENTRO_DEFECTO = cargar_datos()
-    puntos_fijos = cargar_puntos_fijos()
+    puntos_fijos = load_all_sullair_bases()
 except Exception as e:
     st.error(f"Error al cargar el mapa de áreas. Detalle: {e}")
     st.stop()
@@ -661,7 +696,7 @@ if "map_center" not in st.session_state:
 if "map_zoom" not in st.session_state:
     st.session_state.map_zoom = 7
 if "map_theme" not in st.session_state:
-    st.session_state.map_theme = "Claro (Mapa Corporativo)"
+    st.session_state.map_theme = "Satélite Híbrido (Yacimientos y Rutas HD)"
 # Paleta persistente (Supabase REST si está configurado + respaldo JSON local)
 _RUTA_PALETA_LOCAL = os.path.join(_PETROMAPS_DIR, "custom_colors.json")
 
@@ -767,7 +802,7 @@ if "ultimo_toast" not in st.session_state:
     st.session_state.ultimo_toast = None
 
 # ==============================================================================
-# 5. INTERCEPCIÓN DE CLICS EN EL MAPA (SIN RERUNS POR PAN/ZOOM PARA CERO PARPADEO)
+# 5. INTERCEPCIÓN DE CLICS EN EL MAPA (SOLO CONSULTA, SIN RERUNS POR PAN/ZOOM)
 # ==============================================================================
 estado_previo_mapa = st.session_state.get("mapa_folium")
 
@@ -788,15 +823,13 @@ if estado_previo_mapa and estado_previo_mapa.get("last_active_drawing"):
         if meta:
             operador_clic = meta["operador"]
             lat_clic, lon_clic = meta["lat"], meta["lon"]
-            gms_clic = meta["gms"]
         else:
             try:
                 geom = shape(dibujo_activo.get("geometry", {}))
                 c = geom.centroid
                 lat_clic, lon_clic = float(c.y), float(c.x)
-                gms_clic = decimal_a_gms(lat_clic, lon_clic)
             except Exception:
-                lat_clic, lon_clic, gms_clic = None, None, ""
+                lat_clic, lon_clic = None, None
             operador_clic = str(props.get(COL_OPERADORA, "Sin operadora"))
 
         if lat_clic is not None and lon_clic is not None:
@@ -804,44 +837,8 @@ if estado_previo_mapa and estado_previo_mapa.get("last_active_drawing"):
             st.session_state.ultima_operadora = operador_clic
             st.session_state.ultimo_nombre_area = nombre_clic
 
-        color_actual = st.session_state.get("color_activo_hex", "#2B5B84")
-        modo_pintar_activo = st.session_state.get("modo_pintar_activo", False)
-        modo_clic = st.session_state.get("modo_clic_mapa", "🖌️ Pintar / Recolorear")
         if nombre_clic:
-            if not modo_pintar_activo:
-                st.session_state.ultimo_toast = f"ℹ️ Área consultada: {nombre_clic} ({operador_clic})"
-            elif modo_clic.startswith("🧹"):
-                if nombre_clic in st.session_state.areas_pintadas:
-                    del st.session_state.areas_pintadas[nombre_clic]
-                    st.session_state._sync_multiselect_nonce += 1
-                    st.session_state.ultimo_toast = f"🧹 Quitada del listado: {nombre_clic}"
-            else:
-                existente = st.session_state.areas_pintadas.get(nombre_clic)
-                if existente:
-                    color_prev = (existente.get("color") or "").lower()
-                    if color_prev != color_actual.lower():
-                        st.session_state.areas_pintadas[nombre_clic] = {
-                            "color": color_actual,
-                            "operadora": operador_clic,
-                            "lat": lat_clic,
-                            "lon": lon_clic,
-                            "gms": gms_clic,
-                        }
-                        st.session_state.ultimo_toast = f"🔄 Color actualizado ({color_actual}) en {nombre_clic}"
-                    else:
-                        del st.session_state.areas_pintadas[nombre_clic]
-                        st.session_state._sync_multiselect_nonce += 1
-                        st.session_state.ultimo_toast = f"🗑️ Despintada: {nombre_clic}"
-                else:
-                    st.session_state.areas_pintadas[nombre_clic] = {
-                        "color": color_actual,
-                        "operadora": operador_clic,
-                        "lat": lat_clic,
-                        "lon": lon_clic,
-                        "gms": gms_clic,
-                    }
-                    st.session_state._sync_multiselect_nonce += 1
-                    st.session_state.ultimo_toast = f"🖌️ Pintada y agregada al listado: {nombre_clic}"
+            st.session_state.ultimo_toast = f"ℹ️ Área consultada: {nombre_clic} ({operador_clic})"
 
 
 # ==============================================================================
@@ -937,48 +934,33 @@ def procesar_busqueda():
 
 
 # ==============================================================================
-# 7. EXPORTACIÓN DE MAPA A IMAGEN (PNG HD) Y REPORTE EJECUTIVO (PDF)
+# 7. EXPORTACIÓN DE MAPA A IMAGEN (PNG HD), REPORTE (PDF) Y VISTA IMPRIMIBLE
 # ==============================================================================
-def obtener_filas_exportacion() -> list[dict]:
+def obtener_filas_exportacion(auto_area_colors: dict[str, str] | None = None) -> list[dict]:
     """
     Construye la lista normalizada de áreas/coordenadas seleccionadas para el cuadro
-    del PDF y el CSV. Si hay áreas pintadas las incluye todas; si además hay un
-    punto buscado o área iluminada no pintada, también lo incorpora.
+    del PDF, la vista previa imprimible y el CSV/Excel.
     """
     filas = []
     vistas = set()
 
-    for nombre, data in st.session_state.areas_pintadas.items():
-        vistas.add(nombre)
-        filas.append(
-            {
-                "color": data.get("color", "#2B5B84"),
-                "area": nombre,
-                "operadora": data.get("operadora", "Sin operadora"),
-                "gms": data.get("gms", ""),
-                "lat": data.get("lat"),
-                "lon": data.get("lon"),
-            }
-        )
-
-    if (
-        st.session_state.area_elegida != "TODAS"
-        and st.session_state.area_elegida not in vistas
-        and st.session_state.area_elegida in lookup_areas
-    ):
-        area_f = st.session_state.area_elegida
-        info_f = lookup_areas[area_f]
-        vistas.add(area_f)
-        filas.append(
-            {
-                "color": "#1B7A43",
-                "area": area_f,
-                "operadora": info_f.get("operador", "Sin operadora"),
-                "gms": info_f.get("gms", ""),
-                "lat": info_f.get("lat"),
-                "lon": info_f.get("lon"),
-            }
-        )
+    if auto_area_colors:
+        for nombre, color_hex in auto_area_colors.items():
+            if nombre in vistas:
+                continue
+            vistas.add(nombre)
+            info_a = lookup_areas.get(nombre, {})
+            filas.append(
+                {
+                    "color": color_hex,
+                    "area": nombre,
+                    "operadora": info_a.get("operador", "Sin operadora"),
+                    "provincia": info_a.get("provincia", "Neuquén"),
+                    "gms": info_a.get("gms", ""),
+                    "lat": info_a.get("lat"),
+                    "lon": info_a.get("lon"),
+                }
+            )
 
     if st.session_state.ultimas_coordenadas and not filas:
         lat_u, lon_u = st.session_state.ultimas_coordenadas
@@ -987,6 +969,7 @@ def obtener_filas_exportacion() -> list[dict]:
                 "color": "#006837",
                 "area": st.session_state.ultimo_nombre_area or "Coordenada Seleccionada",
                 "operadora": st.session_state.ultima_operadora or "Sullair Argentina",
+                "provincia": "Cuenca Neuquina",
                 "gms": decimal_a_gms(lat_u, lon_u),
                 "lat": lat_u,
                 "lon": lon_u,
@@ -998,127 +981,138 @@ def obtener_filas_exportacion() -> list[dict]:
 
 def generar_imagen_mapa_png(
     gdf: gpd.GeoDataFrame,
-    areas_pintadas: dict,
-    area_elegida: str,
-    operadora_elegida: str,
+    auto_area_colors: dict[str, str],
+    auto_legend: list[tuple[str, str]],
     puntos_fijos_list: list,
     punto_buscado: list | None,
     es_modo_oscuro: bool = False,
     encuadre: str = "Cuenca completa",
+    filter_provincias: list[str] | None = None,
 ) -> bytes:
     """
-    Renderiza el mapa estático en alta resolución (PNG) con todas las áreas pintadas,
-    etiquetas de áreas seleccionadas, bases Sullair y leyenda ejecutiva.
+    Renderiza el mapa estático en alta resolución (PNG) con colores base suaves por provincia,
+    selecciones destacadas automáticamente, bases Sullair de la cuenca y leyenda de referencias.
     """
     bg_fig = "#0F172A" if es_modo_oscuro else "#F8FAFC"
     bg_ax = "#1E293B" if es_modo_oscuro else "#EEF2F6"
     text_main = "#F8FAFC" if es_modo_oscuro else "#0F172A"
-    base_fill = "#334155" if es_modo_oscuro else "#DCE4EC"
     base_edge = "#64748B" if es_modo_oscuro else "#94A3B8"
 
-    fig, ax = plt.subplots(figsize=(12, 8.2), dpi=200)
+    gdf_plot = gdf
+    if filter_provincias and "provincia" in gdf.columns:
+        sub_prov = gdf[gdf["provincia"].isin(filter_provincias)]
+        if not sub_prov.empty:
+            gdf_plot = sub_prov
+
+    fig, ax = plt.subplots(figsize=(12, 8.0), dpi=200)
     fig.patch.set_facecolor(bg_fig)
     ax.set_facecolor(bg_ax)
 
-    # 1. Capa base de todas las áreas hidrocarburíferas
-    gdf.plot(
-        ax=ax,
-        color=base_fill,
-        edgecolor=base_edge,
-        linewidth=0.55,
-        alpha=0.75,
-    )
+    # 1. Capa base diferenciada suavemente por provincia
+    if "provincia" in gdf_plot.columns:
+        for prov_name, grp in gdf_plot.groupby("provincia"):
+            p_style = PROVINCE_BASE_COLORS.get(str(prov_name), PROVINCE_BASE_COLORS["Neuquén"])
+            grp.plot(
+                ax=ax,
+                color=p_style["fill"],
+                edgecolor=p_style["border"],
+                linewidth=0.55,
+                alpha=0.55 if not es_modo_oscuro else 0.35,
+            )
+    else:
+        gdf_plot.plot(
+            ax=ax,
+            color="#334155" if es_modo_oscuro else "#DCE4EC",
+            edgecolor=base_edge,
+            linewidth=0.55,
+            alpha=0.65,
+        )
 
-    # 2. Áreas iluminadas por filtro de Operadora o Área
+    # 2. Áreas seleccionadas con color automático de alto contraste
     gdf_foco_list = []
-    if operadora_elegida != "TODAS":
-        sub_op = gdf[gdf[COL_OPERADORA].astype(str) == operadora_elegida]
-        if not sub_op.empty:
-            sub_op.plot(
-                ax=ax,
-                color="#1B7A43",
-                edgecolor="#064E3B",
-                linewidth=1.3,
-                alpha=0.60,
-            )
-            gdf_foco_list.append(sub_op)
-
-    if area_elegida != "TODAS":
-        sub_ar = gdf[gdf[COL_NOMBRE].astype(str) == area_elegida]
-        if not sub_ar.empty:
-            sub_ar.plot(
-                ax=ax,
-                color="#1B7A43",
-                edgecolor="#064E3B",
-                linewidth=1.6,
-                alpha=0.68,
-            )
-            gdf_foco_list.append(sub_ar)
-
-    # 3. Áreas pintadas con sus colores personalizados y etiquetas
-    patches_leyenda = []
-    for nombre_area, info_p in areas_pintadas.items():
-        color_hex = info_p.get("color", "#2B5B84") if isinstance(info_p, dict) else str(info_p)
-        sub_p = gdf[gdf[COL_NOMBRE].astype(str) == nombre_area]
+    for nombre_area, color_hex in (auto_area_colors or {}).items():
+        sub_p = gdf_plot[gdf_plot[COL_NOMBRE].astype(str) == nombre_area]
         if not sub_p.empty:
             sub_p.plot(
                 ax=ax,
                 color=color_hex,
                 edgecolor="#FFFFFF" if es_modo_oscuro else "#0F172A",
-                linewidth=1.5,
-                alpha=0.82,
+                linewidth=1.45,
+                alpha=0.80,
             )
             gdf_foco_list.append(sub_p)
-            # Etiqueta en el centroide del polígono pintado
-            for _, r_p in sub_p.iterrows():
-                lat_c = r_p.get("lat_centro")
-                lon_c = r_p.get("lon_centro")
-                if pd.notna(lat_c) and pd.notna(lon_c):
-                    ax.annotate(
-                        str(nombre_area),
-                        xy=( float(lon_c), float(lat_c) ),
-                        xytext=(0, 2),
-                        textcoords="offset points",
-                        ha="center",
-                        va="center",
-                        fontsize=7.5,
-                        fontweight="bold",
-                        color="#FFFFFF" if es_modo_oscuro else "#0F172A",
-                        bbox=dict(
-                            boxstyle="round,pad=0.22",
-                            fc=color_hex if es_modo_oscuro else "#FFFFFF",
-                            ec=color_hex,
-                            alpha=0.88,
-                            lw=0.9,
-                        ),
-                        zorder=6,
-                    )
-            op_label = info_p.get("operadora", "") if isinstance(info_p, dict) else ""
-            ley_txt = f"{nombre_area} ({op_label[:22]})" if op_label else str(nombre_area)
-            patches_leyenda.append(mpatches.Patch(color=color_hex, label=ley_txt))
+            if len(auto_area_colors) <= 22:
+                for _, r_p in sub_p.iterrows():
+                    lat_c = r_p.get("lat_centro")
+                    lon_c = r_p.get("lon_centro")
+                    if pd.notna(lat_c) and pd.notna(lon_c):
+                        ax.annotate(
+                            str(nombre_area),
+                            xy=(float(lon_c), float(lat_c)),
+                            xytext=(0, 2),
+                            textcoords="offset points",
+                            ha="center",
+                            va="center",
+                            fontsize=7.2,
+                            fontweight="bold",
+                            color="#FFFFFF" if es_modo_oscuro else "#0F172A",
+                            bbox=dict(
+                                boxstyle="round,pad=0.20",
+                                fc=color_hex if es_modo_oscuro else "#FFFFFF",
+                                ec=color_hex,
+                                alpha=0.88,
+                                lw=0.9,
+                            ),
+                            zorder=6,
+                        )
 
-    # 4. Bases Fijas Sullair
+    # 3. Encuadre (Cuenca completa o Ajustar a selección)
+    if encuadre == "Ajustar a selección" and gdf_foco_list:
+        gdf_concat = pd.concat(gdf_foco_list, ignore_index=True)
+        minx, miny, maxx, maxy = gdf_concat.total_bounds
+        dx = max((maxx - minx) * 0.35, 0.20)
+        dy = max((maxy - miny) * 0.35, 0.20)
+    else:
+        minx, miny, maxx, maxy = gdf_plot.total_bounds
+        dx = (maxx - minx) * 0.05
+        dy = (maxy - miny) * 0.05
+
+    xlim_min, xlim_max = minx - dx, maxx + dx
+    ylim_min, ylim_max = miny - dy, maxy + dy
+    ax.set_xlim(xlim_min, xlim_max)
+    ax.set_ylim(ylim_min, ylim_max)
+
+    # 4. Bases Sullair visibles dentro del encuadre (evita desarmar el encuadre con bases de otras provincias)
     for pf in puntos_fijos_list:
-        ax.scatter(
-            pf["lon"],
-            pf["lat"],
-            color="#006837",
-            edgecolors="#FFFFFF",
-            s=75,
-            marker="^",
-            zorder=7,
-        )
-        ax.annotate(
-            pf["nombre"],
-            xy=(pf["lon"], pf["lat"]),
-            xytext=(5, 4),
-            textcoords="offset points",
-            fontsize=7.5,
-            fontweight="bold",
-            color="#065F46" if not es_modo_oscuro else "#6EE7B7",
-            bbox=dict(boxstyle="round,pad=0.18", fc="#ECFDF5" if not es_modo_oscuro else "#064E3B", ec="#006837", alpha=0.85, lw=0.7),
-            zorder=8,
-        )
+        p_lon = float(pf["lon"])
+        p_lat = float(pf["lat"])
+        if xlim_min <= p_lon <= xlim_max and ylim_min <= p_lat <= ylim_max:
+            ax.scatter(
+                p_lon,
+                p_lat,
+                color="#006837",
+                edgecolors="#FFFFFF",
+                s=75,
+                marker="^",
+                zorder=7,
+            )
+            ax.annotate(
+                pf["nombre"],
+                xy=(p_lon, p_lat),
+                xytext=(5, 4),
+                textcoords="offset points",
+                fontsize=7.5,
+                fontweight="bold",
+                color="#065F46" if not es_modo_oscuro else "#6EE7B7",
+                bbox=dict(
+                    boxstyle="round,pad=0.18",
+                    fc="#ECFDF5" if not es_modo_oscuro else "#064E3B",
+                    ec="#006837",
+                    alpha=0.88,
+                    lw=0.7,
+                ),
+                zorder=8,
+            )
 
     # 5. Punto buscado activo
     if punto_buscado and len(punto_buscado) == 2:
@@ -1132,23 +1126,8 @@ def generar_imagen_mapa_png(
             zorder=9,
         )
 
-    # 6. Encuadre inteligente (Zoom a selección o Cuenca completa)
-    if encuadre == "Ajustar a áreas seleccionadas" and gdf_foco_list:
-        gdf_concat = pd.concat(gdf_foco_list, ignore_index=True)
-        minx, miny, maxx, maxy = gdf_concat.total_bounds
-        dx = max((maxx - minx) * 0.35, 0.18)
-        dy = max((maxy - miny) * 0.35, 0.18)
-        ax.set_xlim(minx - dx, maxx + dx)
-        ax.set_ylim(miny - dy, maxy + dy)
-    else:
-        minx, miny, maxx, maxy = gdf.total_bounds
-        dx = (maxx - minx) * 0.05
-        dy = (maxy - miny) * 0.05
-        ax.set_xlim(minx - dx, maxx + dx)
-        ax.set_ylim(miny - dy, maxy + dy)
-
     ax.set_title(
-        "SULLAIR ARGENTINA — PetroMaps GIS | Áreas Hidrocarburíferas",
+        "SULLAIR ARGENTINA — PetroMaps GIS | Cuenca Neuquina",
         fontsize=12.5,
         fontweight="bold",
         color=text_main,
@@ -1159,10 +1138,11 @@ def generar_imagen_mapa_png(
     ax.tick_params(colors=text_main, labelsize=8)
     ax.grid(True, linestyle="--", linewidth=0.45, alpha=0.4, color=base_edge)
 
+    patches_leyenda = [mpatches.Patch(color=c_hex, label=lbl[:32]) for lbl, c_hex in (auto_legend or [])[:14]]
     if patches_leyenda:
         leg = ax.legend(
-            handles=patches_leyenda[:14],
-            title="Áreas Pintadas",
+            handles=patches_leyenda,
+            title="Referencias",
             loc="lower right",
             fontsize=7.5,
             title_fontsize=8,
@@ -1181,10 +1161,11 @@ def generar_imagen_mapa_png(
 def generar_reporte_mapa_pdf(
     png_bytes: bytes,
     filas_detalle: list[dict],
+    auto_legend: list[tuple[str, str]] | None = None,
 ) -> bytes:
     """
-    Genera un reporte PDF profesional (A4) con encabezado Sullair Argentina,
-    la imagen renderizada del mapa arriba y el cuadro detallado de coordenadas abajo.
+    Genera un reporte PDF (A4) con encabezado Sullair Argentina,
+    la imagen renderizada del mapa, leyenda y cuadro detallado de coordenadas.
     """
     buf = io.BytesIO()
     doc = SimpleDocTemplate(
@@ -1194,7 +1175,7 @@ def generar_reporte_mapa_pdf(
         rightMargin=14 * mm,
         topMargin=14 * mm,
         bottomMargin=14 * mm,
-        title="Reporte PetroMaps - Sullair Argentina",
+        title="PetroMaps - Reporte de Áreas y Coordenadas",
     )
 
     styles = getSampleStyleSheet()
@@ -1245,21 +1226,27 @@ def generar_reporte_mapa_pdf(
     story.append(Paragraph("SULLAIR ARGENTINA S.A. — PetroMaps GIS", title_style))
     story.append(
         Paragraph(
-            f"Reporte Ejecutivo de Áreas Hidrocarburíferas y Coordenadas Seleccionadas &nbsp;|&nbsp; Generado: {fecha_str}",
+            f"Reporte de Áreas y Coordenadas &nbsp;|&nbsp; Generado: {fecha_str}",
             subtitle_style,
         )
     )
 
-    # Imagen del mapa (ancho 182mm proporcional)
     img_stream = io.BytesIO(png_bytes)
-    rl_img = RLImage(img_stream, width=182 * mm, height=124 * mm)
+    rl_img = RLImage(img_stream, width=182 * mm, height=121 * mm)
     story.append(rl_img)
-    story.append(Spacer(1, 6 * mm))
+    story.append(Spacer(1, 5 * mm))
 
-    story.append(Paragraph(f"Detalle de Coordenadas y Áreas Seleccionadas ({len(filas_detalle)})", section_style))
+    if auto_legend:
+        leg_items = " &nbsp;·&nbsp; ".join(
+            f'<font color="{c_hex}">&#9632;</font> {html.escape(lbl)}'
+            for lbl, c_hex in auto_legend[:16]
+        )
+        story.append(Paragraph(f"<b>Referencias:</b> {leg_items}", subtitle_style))
+
+    story.append(Paragraph(f"Detalle de Áreas y Coordenadas ({len(filas_detalle)})", section_style))
 
     if filas_detalle:
-        headers = ["Color", "Área / Concesión", "Empresa Operadora", "Coordenadas (GMS)", "Latitud / Longitud"]
+        headers = ["Color", "Área / Concesión", "Operadora", "Coordenadas (GMS)", "Lat / Lon"]
         table_data = [headers]
         row_styles = [
             ("BACKGROUND", (0, 0), (-1, 0), rl_colors.HexColor("#006837")),
@@ -1311,7 +1298,7 @@ def generar_reporte_mapa_pdf(
     else:
         story.append(
             Paragraph(
-                "No se pintaron áreas específicas en esta vista. Hacé clic sobre uno o más polígonos del mapa para incluirlos en el cuadro.",
+                "Vista general de Cuenca Neuquina sin filtros específicos de operadora o yacimiento.",
                 cell_style,
             )
         )
@@ -1319,6 +1306,94 @@ def generar_reporte_mapa_pdf(
     doc.build(story)
     buf.seek(0)
     return buf.getvalue()
+
+
+def generar_html_vista_imprimible(
+    png_bytes: bytes,
+    filas_detalle: list[dict],
+    auto_legend: list[tuple[str, str]],
+    resumen_texto: str,
+) -> str:
+    """Genera un HTML limpio y autocontenido listo para abrir en una nueva pestaña e imprimir."""
+    png_b64 = base64.b64encode(png_bytes).decode("ascii")
+    fecha_str = datetime.now().strftime("%d/%m/%Y %H:%M")
+
+    legend_html = ""
+    if auto_legend:
+        chips = "".join(
+            f'<span style="display:inline-flex;align-items:center;gap:6px;padding:4px 10px;'
+            f'border-radius:999px;background:#f8fafc;border:1px solid #cbd5e1;font-size:12px;font-weight:600;">'
+            f'<span style="width:11px;height:11px;border-radius:3px;background:{c_hex};display:inline-block;"></span>'
+            f'{html.escape(lbl)}</span>'
+            for lbl, c_hex in auto_legend
+        )
+        legend_html = f'<div style="display:flex;flex-wrap:wrap;gap:8px;margin:12px 0;">{chips}</div>'
+
+    rows_html = ""
+    for r in filas_detalle:
+        lat_v = r.get("lat")
+        lon_v = r.get("lon")
+        dec_str = (
+            f"{float(lat_v):.5f}, {float(lon_v):.5f}"
+            if (lat_v is not None and lon_v is not None and not pd.isna(lat_v) and not pd.isna(lon_v))
+            else "-"
+        )
+        rows_html += (
+            f"<tr>"
+            f'<td style="text-align:center;"><span style="display:inline-block;width:14px;height:14px;border-radius:4px;background:{r.get("color","#2B5B84")};"></span></td>'
+            f'<td><b>{html.escape(str(r.get("area","")))}</b></td>'
+            f'<td>{html.escape(str(r.get("operadora","")))}</td>'
+            f'<td>{html.escape(str(r.get("provincia","")))}</td>'
+            f'<td><code>{html.escape(str(r.get("gms","")))}</code></td>'
+            f'<td><code>{dec_str}</code></td>'
+            f"</tr>"
+        )
+
+    table_block = (
+        f"""
+        <table>
+            <thead>
+                <tr><th>Color</th><th>Área / Yacimiento</th><th>Operadora</th><th>Provincia</th><th>GMS</th><th>Lat / Lon</th></tr>
+            </thead>
+            <tbody>{rows_html}</tbody>
+        </table>
+        """
+        if rows_html
+        else '<p style="color:#64748b;font-size:13px;">Vista general sin selección puntual de áreas.</p>'
+    )
+
+    return f"""<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="utf-8" />
+<title>PetroMaps — Reporte de Áreas y Coordenadas</title>
+<style>
+  body {{ font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; margin: 24px; color: #0f172a; background: #ffffff; }}
+  .top {{ display:flex; justify-content:space-between; align-items:center; border-bottom:2px solid #006837; padding-bottom:10px; margin-bottom:14px; }}
+  .title {{ font-size:20px; font-weight:800; color:#006837; margin:0; }}
+  .sub {{ font-size:12.5px; color:#475569; margin-top:3px; }}
+  .btn-print {{ background:#006837; color:#fff; border:none; border-radius:8px; padding:9px 16px; font-weight:700; cursor:pointer; font-size:13px; }}
+  .map-img {{ width:100%; max-height:72vh; object-fit:contain; border:1px solid #cbd5e1; border-radius:10px; }}
+  table {{ width:100%; border-collapse:collapse; margin-top:14px; font-size:12.5px; }}
+  th {{ background:#006837; color:#fff; text-align:left; padding:8px 10px; }}
+  td {{ border-bottom:1px solid #e2e8f0; padding:7px 10px; }}
+  tr:nth-child(even) td {{ background:#f8fafc; }}
+  @media print {{ .no-print {{ display:none !important; }} body {{ margin: 8mm; }} }}
+</style>
+</head>
+<body>
+  <div class="top">
+    <div>
+      <h1 class="title">SULLAIR ARGENTINA S.A. — PetroMaps GIS</h1>
+      <div class="sub">Reporte de Áreas y Coordenadas · {fecha_str} · {html.escape(resumen_texto)}</div>
+    </div>
+    <button class="btn-print no-print" onclick="window.print()">🖨️ Imprimir / Guardar PDF</button>
+  </div>
+  <img class="map-img" src="data:image/png;base64,{png_b64}" alt="Mapa PetroMaps" />
+  {legend_html}
+  {table_block}
+</body>
+</html>"""
 
 
 # ==============================================================================
@@ -1343,8 +1418,33 @@ def agregar_capa_ruta_logistica(mapa_folium, puntos_ruta, nombre="Ruta Logístic
 
 
 # ==============================================================================
-# 9. BARRA LATERAL (FILTROS, PINCEL, BASES SULLAIR, EXPORTACIÓN Y ADMIN)
+# 9. BARRA LATERAL (FILTROS ESTILO POWER BI, CAPAS Y ACCESOS RÁPIDOS)
 # ==============================================================================
+@st.cache_data(ttl=1800, show_spinner=False)
+def _auto_sync_hp_startup(_nonce: int = 0) -> dict:
+    migrate_and_classify_fixed_facilities()
+    sanitize_all_stored_facilities()
+    return sync_hp_kml_to_store(gdf=gdf_completo, col_nombre=COL_NOMBRE, col_operadora=COL_OPERADORA)
+
+
+_hp_startup_meta = _auto_sync_hp_startup(st.session_state.get("_hp_sync_nonce", 0))
+equipment_all = load_equipment()
+fixed_facilities_all = load_fixed_facilities()
+alerts_live = compute_staleness_alerts(equipment_all)
+
+# Mapa normalizado Área -> Provincia para sincronizar filtros provinciales en flota y plantas
+area_provincia_map = {
+    str(row[COL_NOMBRE]).strip().upper(): str(row.get("provincia", "Neuquén")).strip()
+    for _, row in gdf_completo.iterrows()
+    if pd.notna(row.get(COL_NOMBRE))
+}
+provincias_disponibles = sorted(
+    {str(p).strip() for p in gdf_completo.get("provincia", pd.Series(["Neuquén"])).dropna().tolist() if str(p).strip()}
+)
+
+if "pm_fixed_subtypes_sel" not in st.session_state:
+    st.session_state["pm_fixed_subtypes_sel"] = list(FIXED_FACILITY_TYPES)
+
 with st.sidebar:
     c_logo1, c_logo2 = st.columns([1.2, 1])
     with c_logo1:
@@ -1352,42 +1452,33 @@ with st.sidebar:
             st.image(_SULLAIR_LOGO_PATH, use_container_width=True)
     with c_logo2:
         if os.path.exists(_PETROMAPS_LOGO_PATH):
-            st.image(_PETROMAPS_LOGO_PATH, width=74)
-
-    # --- BOTÓN DE LIMPIEZA GLOBAL ---
-    if st.button("🧹 Limpiar Mapa", type="primary", use_container_width=True):
-        st.session_state.area_elegida = "TODAS"
-        st.session_state.operadora_elegida = "TODAS"
-        st.session_state.punto_buscado = None
-        st.session_state.input_coords = ""
-        st.session_state.busqueda_estado = None
-        st.session_state.areas_pintadas = {}
-        st.session_state.ultimo_dibujo_procesado = None
-        st.session_state.ultimas_coordenadas = None
-        st.session_state.ultima_operadora = None
-        st.session_state.ultimo_nombre_area = None
-        st.session_state.map_center = CENTRO_DEFECTO
-        st.session_state.map_zoom = 7
-        st.session_state._skip_viewport_sync = True
-        st.session_state._sync_multiselect_nonce += 1
-        st.rerun()
+            st.image(_PETROMAPS_LOGO_PATH, width=72)
 
     st.divider()
 
-    # --- 1. BÚSQUEDA DE COORDENADAS Y ENLACES (PRIORIDAD #1) ---
+    # --- 1. BÚSQUEDA DE LINK O COORDENADAS (PROTAGÓNICO) ---
     st.markdown("### 📍 Buscar Link o Coordenadas")
-    c_inp, c_go = st.columns([3.2, 1])
+    c_inp, c_go, c_clr = st.columns([3.0, 0.85, 0.85])
     with c_inp:
         st.text_input(
             "Link de Maps, GMS o Decimales:",
             key="input_coords",
             on_change=programar_busqueda,
             placeholder="Link de Google Maps o coordenadas",
+            label_visibility="collapsed",
         )
     with c_go:
-        st.markdown("<div style='height:27px'></div>", unsafe_allow_html=True)
         if st.button("🔍", key="btn_buscar_coords", use_container_width=True, help="Buscar ubicación"):
             programar_busqueda()
+    with c_clr:
+        if st.button("✕", key="btn_clear_coord_only", use_container_width=True, help="Limpiar solo la coordenada buscada"):
+            st.session_state.punto_buscado = None
+            st.session_state.input_coords = ""
+            st.session_state.busqueda_estado = None
+            st.session_state.ultimas_coordenadas = None
+            st.session_state.ultima_operadora = None
+            st.session_state.ultimo_nombre_area = None
+            st.rerun()
 
     search_status_slot = st.empty()
     if st.session_state.pop("_pending_search_run", False):
@@ -1409,111 +1500,101 @@ with st.sidebar:
 
     st.divider()
 
-    # --- 2. SELECCIÓN DE ÁREAS Y OPERADORAS (PRIORIDAD #2) ---
-    st.markdown("### 🔎 Selección de Áreas")
-    lista_areas = ["TODAS"] + sorted(gdf_completo[COL_NOMBRE].dropna().astype(str).unique().tolist())
-    lista_operadoras = ["TODAS"] + sorted(gdf_completo[COL_OPERADORA].dropna().astype(str).unique().tolist())
+    # --- 2. SEGMENTADORES Y CAPAS (ESTILO POWER BI) ---
+    st.markdown("### 🧭 Filtros y Capas")
 
-    pending_area = st.session_state.pop("_pending_area_elegida", None)
-    if pending_area and pending_area in lista_areas:
-        st.session_state.area_elegida = pending_area
-    pending_op = st.session_state.pop("_pending_operadora_elegida", None)
-    if pending_op and pending_op in lista_operadoras:
-        st.session_state.operadora_elegida = pending_op
+    flt_provincias = st.multiselect(
+        "Región / Provincia:",
+        options=provincias_disponibles,
+        default=[],
+        placeholder="Todas (Cuenca Neuquina)",
+        key="flt_provincias",
+    )
 
-    st.selectbox("Área específica:", lista_areas, key="area_elegida", on_change=on_area_change)
-    st.selectbox("Empresa operadora:", lista_operadoras, key="operadora_elegida", on_change=on_operadora_change)
+    # Acotar polígonos según provincia para poblar operadoras y yacimientos en cascada
+    gdf_scope_prov = (
+        gdf_completo[gdf_completo["provincia"].isin(flt_provincias)]
+        if flt_provincias and "provincia" in gdf_completo.columns
+        else gdf_completo
+    )
 
-    # --- 2B. CAPAS DE FLOTAS, EQUIPOS Y BASES SULLAIR ---
-    @st.cache_data(ttl=1800, show_spinner=False)
-    def _auto_sync_hp_startup(_nonce: int = 0) -> dict:
-        migrate_and_classify_fixed_facilities()
-        return sync_hp_kml_to_store(gdf=gdf_completo, col_nombre=COL_NOMBRE, col_operadora=COL_OPERADORA)
+    all_emp_set = set(gdf_scope_prov[COL_OPERADORA].dropna().astype(str).str.strip().tolist())
+    for e in equipment_all:
+        if e.get("empresa"):
+            all_emp_set.add(str(e["empresa"]).strip())
+        if e.get("operadora"):
+            all_emp_set.add(str(e["operadora"]).strip())
+    for f in fixed_facilities_all:
+        if f.get("empresa"):
+            all_emp_set.add(str(f["empresa"]).strip())
+        if f.get("operadora"):
+            all_emp_set.add(str(f["operadora"]).strip())
+    all_emp_opts = sorted(x for x in all_emp_set if x and x.lower() not in ("nan", "none"))
 
-    _hp_startup_meta = _auto_sync_hp_startup(st.session_state.get("_hp_sync_nonce", 0))
-    equipment_all = load_equipment()
-    fixed_facilities_all = load_fixed_facilities()
-    alerts_live = compute_staleness_alerts(equipment_all)
+    flt_empresas = st.multiselect(
+        "Operadora / Empresa:",
+        options=all_emp_opts,
+        default=[],
+        placeholder="Todas las operadoras y empresas",
+        key="flt_fleet_empresas",
+    )
 
-    with st.expander("🧭 Filtros de Flota e Infraestructura", expanded=True):
-        show_sullair_bases = st.toggle("🏢 Bases Sullair Argentina", value=True, key="tog_sullair_bases")
-        show_fixed_facilities = st.toggle("🏭 Infraestructura Fija (Plantas)", value=True, key="tog_fixed_facilities")
-        show_warehouses = st.toggle("📦 Almacenes", value=True, key="tog_warehouses")
-        show_future_new = st.toggle("📌 Próximas Locaciones (NEW)", value=True, key="tog_future_new")
-        show_inactive_base = st.toggle("🏠 Mostrar En Base / Inactivos", value=False, key="tog_show_inactive")
+    # Yacimientos / Áreas acotados dinámicamente por Provincia + Operadora
+    op_sel_low = {x.lower() for x in flt_empresas}
+    if op_sel_low:
+        gdf_scope_yac = gdf_scope_prov[
+            gdf_scope_prov[COL_OPERADORA].astype(str).str.strip().str.lower().isin(op_sel_low)
+        ]
+    else:
+        gdf_scope_yac = gdf_scope_prov
 
-        # Universo completo de operadoras/empresas (equipos móviles + plantas fijas)
-        all_emp_set = set()
-        for e in equipment_all:
-            if e.get("empresa"):
-                all_emp_set.add(str(e["empresa"]).strip())
-            if e.get("operadora"):
-                all_emp_set.add(str(e["operadora"]).strip())
-        for f in fixed_facilities_all:
-            if f.get("empresa"):
-                all_emp_set.add(str(f["empresa"]).strip())
-            if f.get("operadora"):
-                all_emp_set.add(str(f["operadora"]).strip())
-        all_emp_opts = sorted(x for x in all_emp_set if x)
-
-        flt_empresas = st.multiselect(
-            "Operadora / Empresa:",
-            options=all_emp_opts,
-            default=[],
-            placeholder="Todas las operadoras y empresas",
-            key="flt_fleet_empresas",
-        )
-
-        # Yacimientos acotados dinámicamente si hay operadoras seleccionadas
-        op_sel_low = {x.lower() for x in flt_empresas}
-        all_yac_set = set()
-        for rec_y in list(equipment_all) + list(fixed_facilities_all):
-            yac_v = str(rec_y.get("yacimiento") or "").strip()
-            if not yac_v:
+    all_yac_set = set(gdf_scope_yac[COL_NOMBRE].dropna().astype(str).str.strip().tolist())
+    for rec_y in list(equipment_all) + list(fixed_facilities_all):
+        yac_v = str(rec_y.get("yacimiento") or "").strip()
+        if not yac_v:
+            continue
+        if op_sel_low:
+            e_low = str(rec_y.get("empresa") or "").strip().lower()
+            o_low = str(rec_y.get("operadora") or "").strip().lower()
+            if e_low not in op_sel_low and o_low not in op_sel_low:
                 continue
-            if op_sel_low:
-                e_low = str(rec_y.get("empresa") or "").strip().lower()
-                o_low = str(rec_y.get("operadora") or "").strip().lower()
-                if e_low not in op_sel_low and o_low not in op_sel_low:
-                    continue
-            all_yac_set.add(yac_v)
-        all_yac_opts = sorted(all_yac_set)
+        all_yac_set.add(yac_v)
+    all_yac_opts = sorted(x for x in all_yac_set if x and x.lower() not in ("nan", "none"))
 
-        flt_yacimientos = st.multiselect(
-            "Yacimiento / Área:",
-            options=all_yac_opts,
-            default=[],
-            placeholder="Todos los yacimientos",
-            key="flt_fleet_yacs",
-        )
+    flt_yacimientos = st.multiselect(
+        "Yacimiento / Área:",
+        options=all_yac_opts,
+        default=[],
+        placeholder="Todos los yacimientos / áreas",
+        key="flt_fleet_yacs",
+    )
+
+    # Bloque A: Flota en Campo (Móviles — ON por defecto)
+    with st.expander("Flota en Campo (Móviles)", expanded=True):
+        show_mobile_fleet = st.toggle("Mostrar Flota en Campo", value=True, key="tog_mobile_fleet")
         flt_familias = st.multiselect(
-            "Familia de Equipo Móvil:",
+            "Familias móviles:",
             options=MOBILE_FAMILY_NAMES,
             default=[],
             placeholder="Todas las familias móviles",
             key="flt_fleet_familias",
+            disabled=not show_mobile_fleet,
         )
+        show_future_new = st.toggle("📌 Próximas Locaciones (NEW)", value=False, key="tog_future_new", disabled=not show_mobile_fleet)
+        show_inactive_base = st.toggle("🏠 En Base / Inactivos", value=False, key="tog_show_inactive", disabled=not show_mobile_fleet)
 
-        if st.button("🔄 Sincronizar H&P", use_container_width=True, key="btn_sb_sync_hp"):
-            with st.spinner("Sincronizando KML de Helmerich & Payne..."):
-                res_hp = sync_hp_kml_to_store(gdf=gdf_completo, col_nombre=COL_NOMBRE, col_operadora=COL_OPERADORA)
-                st.session_state["_hp_sync_nonce"] = st.session_state.get("_hp_sync_nonce", 0) + 1
-            if res_hp.get("ok"):
-                st.success(f"H&P actualizado: {res_hp.get('rigs_current', 0)} actuales, {res_hp.get('rigs_future', 0)} NEW.")
-                st.rerun()
-            else:
-                st.warning(f"No se pudo sincronizar H&P: {res_hp.get('error', '')}")
-        _hp_meta_disp = load_sync_meta("hp_kml") or _hp_startup_meta
-        if _hp_meta_disp and _hp_meta_disp.get("last_sync"):
-            st.caption(f"🤖 Sync H&P: `{str(_hp_meta_disp.get('last_sync'))[:16].replace('T', ' ')}` UTC")
-
-    # Control granular por subtipo de Planta / Instalación Fija
-    if "pm_fixed_subtypes_sel" not in st.session_state:
-        st.session_state["pm_fixed_subtypes_sel"] = list(FIXED_FACILITY_TYPES)
-    with st.expander("🏭 Subtipos de Infraestructura Fija", expanded=False):
+    # Bloque B: Infraestructura Fija (Manual ON por defecto, GIS masivo OFF por defecto)
+    with st.expander("Infraestructura Fija", expanded=False):
+        show_fixed_manual = st.toggle("🏗️ Cargas Manuales", value=True, key="tog_fixed_manual")
+        show_fixed_gis = st.toggle(
+            "🛰️ GIS Neuquén y Nación",
+            value=False,
+            key="tog_fixed_gis",
+            help="Apagado por defecto para carga rápida. Se activa automáticamente al filtrar por Operadora o Yacimiento.",
+        )
         cs1, cs2 = st.columns(2)
         with cs1:
-            if st.button("Seleccionar todo", key="btn_sub_all", use_container_width=True):
+            if st.button("Todo", key="btn_sub_all", use_container_width=True):
                 st.session_state["pm_fixed_subtypes_sel"] = list(FIXED_FACILITY_TYPES)
                 st.rerun()
         with cs2:
@@ -1527,80 +1608,64 @@ with st.sidebar:
             placeholder="Ningún subtipo seleccionado",
         )
 
-    # Capas WMS oficiales de Neuquén (livianas, apagadas por defecto)
+    # Bloque C: Capas de Referencia (Bases Sullair + WMS Neuquén)
     active_wms_layers = []
-    with st.expander("🗺️ Capas WMS Neuquén (En vivo)", expanded=False):
-        st.caption("Capas oficiales en tiempo real desde GeoServer Neuquén (apagadas por defecto para máxima velocidad).")
+    with st.expander("Capas de Referencia", expanded=False):
+        show_sullair_bases = st.toggle("🏢 Bases Sullair — Cuenca Neuquina", value=True, key="tog_sullair_bases")
+        show_sullair_nacional = st.toggle("🇦🇷 Bases Sullair — Resto del País", value=False, key="tog_sullair_nacional")
+        st.markdown("---")
+        st.caption("Capas WMS Neuquén (en vivo, apagadas por defecto):")
         for wms_cfg in WMS_NEUQUEN_LAYERS:
             if st.toggle(wms_cfg["label"], value=False, key=f"tog_{wms_cfg['key']}"):
                 active_wms_layers.append(wms_cfg["layer"])
 
-    # --- BOTÓN ACTIVAR / DESACTIVAR MODO PINTAR ---
-    if "modo_pintar_activo" not in st.session_state:
-        st.session_state.modo_pintar_activo = False
-
-    pintar_on = st.session_state.modo_pintar_activo
-    btn_pintar_label = "🎨 Pintar Áreas: ACTIVADO" if pintar_on else "ℹ️ Solo Info (Activar Pincel)"
-    if st.button(
-        btn_pintar_label,
-        key="btn_toggle_pintar",
-        use_container_width=True,
-        type="primary" if pintar_on else "secondary",
-        help="Activá para pintar/despintar áreas al hacer clic en el mapa. Desactivado = solo muestra información del área."
-    ):
-        st.session_state.modo_pintar_activo = not pintar_on
+    # Botón discreto para limpiar filtros
+    if st.button("↺ Limpiar filtros", key="btn_reset_filters_only", use_container_width=True):
+        for k_clr in ["flt_provincias", "flt_fleet_empresas", "flt_fleet_yacs", "flt_fleet_familias"]:
+            st.session_state[k_clr] = []
+        st.session_state["pm_fixed_subtypes_sel"] = list(FIXED_FACILITY_TYPES)
+        st.session_state["tog_mobile_fleet"] = True
+        st.session_state["tog_fixed_manual"] = True
+        st.session_state["tog_fixed_gis"] = False
+        st.session_state["tog_future_new"] = False
+        st.session_state["tog_show_inactive"] = False
+        st.session_state["tog_sullair_bases"] = True
+        st.session_state["tog_sullair_nacional"] = False
+        st.session_state.map_center = CENTRO_DEFECTO
+        st.session_state.map_zoom = 7
+        st.session_state._skip_viewport_sync = True
         st.rerun()
 
-    if pintar_on:
-        color_activo_actual = st.session_state.get("color_activo_hex", "#2B5B84")
-        st.markdown(
-            f"""
-            <div class="pm-swatch-box">
-                <span class="pm-swatch-dot" style="background:{color_activo_actual};"></span>
-                <span>Pincel activo: <b>{color_activo_actual.upper()}</b></span>
-            </div>
-            """,
-            unsafe_allow_html=True,
+    st.divider()
+
+    # --- 3. MAPA Y ACCESOS RÁPIDOS (COLAPSADO) ---
+    with st.expander("⚙️ Mapa y Accesos Rápidos", expanded=False):
+        st.markdown("**Tema Visual del Mapa**")
+        MAP_THEME_OPTIONS = [
+            "Satélite Híbrido (Yacimientos y Rutas HD)",
+            "Claro",
+            "Oscuro",
+            "Terreno",
+        ]
+        if st.session_state.get("map_theme") not in MAP_THEME_OPTIONS:
+            st.session_state.map_theme = "Satélite Híbrido (Yacimientos y Rutas HD)"
+
+        st.radio(
+            "Capa base:",
+            options=MAP_THEME_OPTIONS,
+            key="map_theme",
+            label_visibility="collapsed",
         )
-    else:
-        st.caption("ℹ️ Clic en el mapa = solo consulta info del área (sin pintar).")
 
-    num_pintadas = len(st.session_state.areas_pintadas)
-    if num_pintadas > 0:
-        c_p1, c_p2 = st.columns([1.4, 1.6])
-        with c_p1:
-            st.caption(f"🖌️ Pintadas: **{num_pintadas}**")
-        with c_p2:
-            if st.button("🗑️ Limpiar pintadas", use_container_width=True):
-                st.session_state.areas_pintadas = {}
-                st.session_state._sync_multiselect_nonce += 1
-                st.rerun()
-
-    st.divider()
-
-    # --- 3. INFORMACIÓN DEL POLÍGONO CLIQUEADO ---
-    st.markdown("### 📄 Información del Área")
-    info_placeholder = st.empty()
-    if not estado_previo_mapa or not estado_previo_mapa.get("last_active_drawing"):
-        info_placeholder.info("👈 Hacé clic en un área del mapa para ver toda su información acá.")
-    else:
-        props_clicked = estado_previo_mapa["last_active_drawing"].get("properties", {})
-        items_str = [(str(k), str(v) if v is not None else "") for k, v in props_clicked.items()]
-        df_props = pd.DataFrame(items_str, columns=["Dato", "Valor"])
-        with info_placeholder.container():
-            st.success(f"**{props_clicked.get(COL_NOMBRE, 'Área seleccionada')}**")
-            st.dataframe(df_props, hide_index=True, use_container_width=True, height=210)
-
-    st.divider()
-
-    # --- 4. BASES SULLAIR (ACCESO RÁPIDO) ---
-    with st.expander("🏢 Bases Sullair (Ir rápido)", expanded=False):
+        st.markdown("---")
+        st.markdown("**Ir rápido a Bases Sullair**")
         for p in puntos_fijos:
-            col_b1, col_b2 = st.columns([3, 1])
+            col_b1, col_b2 = st.columns([3.1, 1])
             with col_b1:
-                st.write(f"🟢 **{p['nombre']}**")
+                tag_reg = "🟢" if p.get("region") == "Cuenca Neuquina" else "📍"
+                st.markdown(f"{tag_reg} **{p['nombre']}**")
             with col_b2:
-                if st.button("📍 Ir", key=f"btn_ir_{p['id']}"):
+                if st.button("Ir", key=f"btn_ir_{p['id']}", use_container_width=True):
                     st.session_state._skip_viewport_sync = True
                     st.session_state.map_center = [p["lat"], p["lon"]]
                     st.session_state.map_zoom = 13
@@ -1609,108 +1674,8 @@ with st.sidebar:
                     st.session_state.ultimo_nombre_area = p["nombre"]
                     st.rerun()
 
-    # --- 5. CONFIGURACIÓN (TEMA, COLOR DEL PINCEL, PALETA) ---
-    with st.expander("⚙️ Configuración (Tema & Pincel)", expanded=False):
-        st.markdown("**🌓 Tema Visual del Mapa**")
-        MAP_THEME_OPTIONS = [
-            "Claro (Mapa Corporativo)",
-            "Oscuro (Noche Ejecutiva)",
-            "Satélite Híbrido (Yacimientos & Rutas HD)",
-            "Terreno & Relieve (Topográfico)",
-        ]
-        if st.session_state.get("map_theme") not in MAP_THEME_OPTIONS:
-            st.session_state.map_theme = "Claro (Mapa Corporativo)"
-
-        st.radio(
-            "Capa base del mapa:",
-            options=MAP_THEME_OPTIONS,
-            key="map_theme",
-            help="Capas cartográficas de alta resolución (hasta Zoom 20) sin límite de acercamiento.",
-        )
-
-        st.markdown("---")
-        st.markdown("**🎨 Opciones de Pincel**")
-        st.radio(
-            "Acción cuando el pincel está activo:",
-            options=["🖌️ Pintar / Recolorear", "🧹 Borrar con clic"],
-            key="modo_clic_mapa",
-            horizontal=True,
-        )
-
-        opciones_paleta = (
-            list(PALETA_PROFESIONAL.keys())
-            + list(st.session_state.paleta_personalizada.keys())
-            + ["Color personalizado..."]
-        )
-        pending_preset = st.session_state.pop("_pending_preset_color", None)
-        if pending_preset and pending_preset in opciones_paleta:
-            st.session_state.preset_color_pincel = pending_preset
-        if st.session_state.get("preset_color_pincel") not in opciones_paleta:
-            st.session_state.preset_color_pincel = opciones_paleta[0]
-
-        st.selectbox(
-            "Tono profesional:",
-            options=opciones_paleta,
-            key="preset_color_pincel",
-            on_change=on_preset_color_change,
-            help="Colores ejecutivos calibrados para cartografía técnica y reportes PDF.",
-        )
-
-        if st.session_state.get("preset_color_pincel") == "Color personalizado...":
-            cp_key = f"color_picker_pincel_{st.session_state.get('_cp_nonce', 0)}"
-            picked_hex = st.color_picker(
-                "Elegí tu color personalizado:",
-                value=st.session_state.color_activo_hex,
-                key=cp_key,
-                on_change=on_custom_color_change,
-            )
-            if picked_hex:
-                st.session_state.color_activo_hex = picked_hex
-
-            c_save_n, c_save_b = st.columns([2, 1])
-            with c_save_n:
-                nombre_tono = st.text_input(
-                    "Nombre opcional:",
-                    placeholder="Ej: YPF Custom",
-                    key="custom_tone_name",
-                    label_visibility="collapsed",
-                )
-            with c_save_b:
-                if st.button("💾 Guardar", key="btn_save_custom_tone", use_container_width=True):
-                    hex_val = st.session_state.color_activo_hex.upper()
-                    label_tono = (nombre_tono or "").strip() or f"Personalizado ({hex_val})"
-                    etiqueta_final = label_tono if label_tono.startswith("★") else f"★ {label_tono} ({hex_val})"
-                    st.session_state.paleta_personalizada[etiqueta_final] = hex_val
-                    destino = _guardar_paleta_personalizada(
-                        st.session_state.paleta_personalizada,
-                        nuevo_nombre=etiqueta_final,
-                        nuevo_hex=hex_val,
-                    )
-                    st.session_state._pending_preset_color = etiqueta_final
-                    st.session_state.ultimo_toast = (
-                        f"🎨 Tono guardado en Supabase: {etiqueta_final}"
-                        if destino == "supabase"
-                        else f"🎨 Tono guardado: {etiqueta_final}"
-                    )
-                    st.rerun()
-
     st.divider()
-
-    # --- ADMINISTRACIÓN DE CARTOGRAFÍA (SOLO ADMIN) ---
-    if st.session_state.usuario == "admin":
-        st.sidebar.markdown("### 🗺️ Administración de Cartografía")
-        col_upd, col_rbk = st.sidebar.columns(2)
-        with col_upd:
-            if st.button("🔄 Actualizar", use_container_width=True, help="Descarga la última versión oficial y guarda un backup"):
-                actualizar_datos()
-        with col_rbk:
-            hay_backup = os.path.exists(BACKUP_DIR) and bool(os.listdir(BACKUP_DIR))
-            if st.button("⏪ Rollback", use_container_width=True, disabled=not hay_backup, help="Restaura la versión anterior del mapa"):
-                restaurar_backup()
-        st.divider()
-
-    st.caption("© 2026 - Desarrollado por Fede García Cendra para Sullair Argentina S.A.")
-    st.caption("Consultas a: fcendra@sullair.com.ar")
+    st.caption("© 2026 - Sullair Argentina S.A.")
 
     if st.button("Cerrar Sesión", use_container_width=True):
         st.session_state.usuario = None
@@ -1719,50 +1684,77 @@ with st.sidebar:
         st.rerun()
 
 # ==============================================================================
-# 10. ESTILOS DINÁMICOS Y CONSTRUCCIÓN DEL MAPA FOLIUM
+# 10. COLOREADO AUTOMÁTICO DE SELECCIONES Y CONSTRUCCIÓN DEL MAPA FOLIUM
 # ==============================================================================
-tema_actual = st.session_state.get("map_theme", "Claro (Mapa Corporativo)")
+tema_actual = st.session_state.get("map_theme", "Satélite Híbrido (Yacimientos y Rutas HD)")
 es_modo_oscuro = "Oscuro" in tema_actual or "Satélite" in tema_actual
+
+# Construir asignación automática de colores de alto contraste para selecciones activas
+auto_area_colors: dict[str, str] = {}
+auto_legend: list[tuple[str, str]] = []
+
+if flt_yacimientos:
+    for idx_y, yac_name in enumerate(flt_yacimientos):
+        c_hex = SELECTION_COLORS[idx_y % len(SELECTION_COLORS)]
+        auto_area_colors[yac_name] = c_hex
+        op_lbl = lookup_areas.get(yac_name, {}).get("operador", "")
+        leg_lbl = f"{yac_name} ({op_lbl})" if op_lbl and op_lbl != "Sin operadora" else yac_name
+        auto_legend.append((leg_lbl, c_hex))
+elif flt_empresas:
+    op_color_map = {
+        op_name.lower(): SELECTION_COLORS[idx_o % len(SELECTION_COLORS)]
+        for idx_o, op_name in enumerate(flt_empresas)
+    }
+    for op_name in flt_empresas:
+        auto_legend.append((op_name, op_color_map[op_name.lower()]))
+    for _, row_a in gdf_scope_prov.iterrows():
+        a_nom = str(row_a.get(COL_NOMBRE, "")).strip()
+        a_op = str(row_a.get(COL_OPERADORA, "")).strip()
+        if a_op.lower() in op_color_map and a_nom:
+            auto_area_colors[a_nom] = op_color_map[a_op.lower()]
+
+# Filtrar polígonos visibles por provincia (si se eligieron provincias)
+gdf_mapa_visible = (
+    gdf_simplificado[gdf_simplificado["provincia"].isin(flt_provincias)]
+    if flt_provincias and "provincia" in gdf_simplificado.columns
+    else gdf_simplificado
+)
+
+hay_seleccion_areas = bool(auto_area_colors)
 
 
 def estilo_iluminado(feature):
     props = feature.get("properties", {})
-    nombre_area = str(props.get(COL_NOMBRE, ""))
-    empresa = str(props.get(COL_OPERADORA, ""))
+    nombre_area = str(props.get(COL_NOMBRE, "")).strip()
+    prov = str(props.get("provincia", "Neuquén")).strip()
 
-    # 1. Polígonos pintados manualmente (tonos profesionales con borde nítido)
-    if nombre_area in st.session_state.areas_pintadas:
-        info_pintada = st.session_state.areas_pintadas[nombre_area]
-        color_guardado = info_pintada["color"] if isinstance(info_pintada, dict) else info_pintada
+    # 1. Área destacada por selección de Yacimiento u Operadora (color automático contrastado)
+    if nombre_area in auto_area_colors:
+        c_sel = auto_area_colors[nombre_area]
         return {
-            "fillColor": color_guardado,
-            "color": "#F8FAFC" if es_modo_oscuro else "#1E293B",
-            "weight": 2.2,
-            "fillOpacity": 0.68,
+            "fillColor": c_sel,
+            "color": "#FFFFFF" if es_modo_oscuro else "#0F172A",
+            "weight": 2.4,
+            "fillOpacity": 0.62,
         }
 
-    # 2. Polígonos filtrados o vista general sobria
-    iluminar = False
-    if st.session_state.area_elegida != "TODAS" and nombre_area == st.session_state.area_elegida:
-        iluminar = True
-    elif st.session_state.operadora_elegida != "TODAS" and empresa == st.session_state.operadora_elegida:
-        iluminar = True
-    elif st.session_state.area_elegida == "TODAS" and st.session_state.operadora_elegida == "TODAS":
-        if es_modo_oscuro:
-            return {"fillColor": "#3B6998", "color": "#7DA2C8", "weight": 1.1, "fillOpacity": 0.25}
-        return {"fillColor": "#5B82A6", "color": "#334E68", "weight": 1.0, "fillOpacity": 0.24}
-
-    if iluminar:
-        if es_modo_oscuro:
-            return {"fillColor": "#2E9E5B", "color": "#ECFDF5", "weight": 2.6, "fillOpacity": 0.62}
-        return {"fillColor": "#1B7A43", "color": "#064E3B", "weight": 2.6, "fillOpacity": 0.60}
-    else:
-        if es_modo_oscuro:
-            return {"fillColor": "#334155", "color": "#475569", "weight": 0.8, "fillOpacity": 0.14}
-        return {"fillColor": "#CBD5E1", "color": "#94A3B8", "weight": 0.8, "fillOpacity": 0.12}
+    # 2. Áreas base suaves por provincia (más tenues aún cuando hay una selección activa)
+    p_style = PROVINCE_BASE_COLORS.get(prov, PROVINCE_BASE_COLORS["Neuquén"])
+    if hay_seleccion_areas:
+        return {
+            "fillColor": p_style["fill"],
+            "color": p_style["border"],
+            "weight": 0.75,
+            "fillOpacity": 0.08 if es_modo_oscuro else 0.12,
+        }
+    return {
+        "fillColor": p_style["fill"],
+        "color": p_style["border"],
+        "weight": 1.0,
+        "fillOpacity": 0.16 if es_modo_oscuro else 0.22,
+    }
 
 
-# Capas cartográficas de alta resolución (Zoom 1 a 20 nativo sin "Map data not yet available")
 usar_filtro_oscuro_css = False
 if "Oscuro" in tema_actual:
     tile_url = "https://mt1.google.com/vt/lyrs=m&hl=es&x={x}&y={y}&z={z}"
@@ -1778,10 +1770,6 @@ else:
     tile_url = "https://mt1.google.com/vt/lyrs=m&hl=es&x={x}&y={y}&z={z}"
     tile_attr = "Cartografía HD &copy; Google Maps / SullApps GIS"
 
-# Mantener location/zoom_start estáticos en folium.Map para que streamlit-folium
-# no regenere ni parpadee el iframe en cada rerun; los saltos programáticos
-# (búsqueda, filtro o reset) se aplican vía center/zoom de st_folium.
-# prefer_canvas=True mejora fluidez y compatibilidad en Android TV y Miracast.
 mapa = folium.Map(
     location=CENTRO_DEFECTO,
     zoom_start=7,
@@ -1790,7 +1778,6 @@ mapa = folium.Map(
     prefer_canvas=True,
 )
 
-# CSS global dentro de Leaflet: evitar desborde en tooltips y mejorar compatibilidad TV/Miracast
 mapa.get_root().header.add_child(
     folium.Element(
         "<style>"
@@ -1821,13 +1808,16 @@ if usar_filtro_oscuro_css:
         )
     )
 
+tooltip_fields = [COL_NOMBRE, COL_OPERADORA, "provincia"] if "provincia" in gdf_mapa_visible.columns else [COL_NOMBRE, COL_OPERADORA]
+tooltip_aliases = ["🛢️ Área:", "🏢 Operadora:", "🗺️ Provincia:"] if "provincia" in gdf_mapa_visible.columns else ["🛢️ Área:", "🏢 Operadora:"]
+
 folium.GeoJson(
-    gdf_simplificado,
+    gdf_mapa_visible,
     name="Áreas Concesionadas",
     style_function=estilo_iluminado,
     tooltip=folium.GeoJsonTooltip(
-        fields=[COL_NOMBRE, COL_OPERADORA],
-        aliases=["🛢️ Área:", "🏢 Operadora:"],
+        fields=tooltip_fields,
+        aliases=tooltip_aliases,
         style=(
             "background-color: #0F172A; color: #F8FAFC; border: 1px solid #38BDF8; border-radius: 6px; padding: 6px 10px; font-family: sans-serif;"
             if es_modo_oscuro
@@ -1836,27 +1826,24 @@ folium.GeoJson(
     ),
 ).add_to(mapa)
 
-_fam_toggles = st.session_state.get("pm_family_toggles") or {f: True for f in FAMILY_NAMES}
-_effective_families = [f for f in MOBILE_FAMILY_NAMES if _fam_toggles.get(f, True)]
-if flt_familias:
-    _effective_families = [f for f in _effective_families if f in flt_familias]
-_eff_show_bases = show_sullair_bases and bool(_fam_toggles.get("Base / Logística", True))
-_eff_show_facs = show_fixed_facilities and bool(_fam_toggles.get("Planta / Instalación Fija", True))
-_eff_show_wh = show_warehouses and bool(_fam_toggles.get("Almacén", True))
-
 _pres_mode = bool(st.session_state.get("pm_presentation_mode", False))
 
-# Filtrar en Python antes de dibujar en Folium (sincroniza mapa + resumen del header + alta performance)
+# Si el usuario filtró explícitamente por Operadora o Yacimiento, activar GIS oficial para que aparezcan sus plantas
+_eff_show_fixed_gis = show_fixed_gis or bool(flt_empresas) or bool(flt_yacimientos)
+
 filtered_equipment, filtered_facilities = filter_fleet_and_facilities(
     equipment_list=equipment_all,
     fixed_facilities=fixed_facilities_all,
     show_inactive_or_base=show_inactive_base,
     filter_operadoras=flt_empresas or None,
     filter_yacimientos=flt_yacimientos or None,
-    filter_mobile_families=_effective_families,
+    filter_mobile_families=flt_familias or None,
     filter_fixed_subtypes=flt_fixed_subtypes,
-    show_fixed_facilities=_eff_show_facs,
-    show_warehouses=_eff_show_wh,
+    show_mobile_fleet=show_mobile_fleet,
+    show_fixed_manual=show_fixed_manual,
+    show_fixed_gis=_eff_show_fixed_gis,
+    filter_provincias=flt_provincias or None,
+    area_provincia_map=area_provincia_map,
 )
 
 add_fleet_and_bases_layers_to_map(
@@ -1866,15 +1853,16 @@ add_fleet_and_bases_layers_to_map(
     gdf_completo=gdf_completo,
     col_nombre=COL_NOMBRE,
     col_operadora=COL_OPERADORA,
-    show_sullair_bases=_eff_show_bases,
+    show_sullair_bases=show_sullair_bases,
+    show_sullair_nacional=show_sullair_nacional,
     show_future_new=show_future_new,
     show_inactive_or_base=True,
     filter_companies=None,
     filter_families=None,
     filter_yacimientos=None,
     fixed_facilities=filtered_facilities,
-    show_fixed_facilities=_eff_show_facs,
-    show_warehouses=_eff_show_wh,
+    show_fixed_facilities=(show_fixed_manual or _eff_show_fixed_gis),
+    show_warehouses=(show_fixed_manual or _eff_show_fixed_gis),
     active_wms_layers=active_wms_layers,
     layer_control_collapsed=(not _pres_mode),
 )
@@ -1886,12 +1874,152 @@ if st.session_state.punto_buscado:
         icon=folium.Icon(color="red", icon="info-sign"),
     ).add_to(mapa)
 
-ruta_activa = None
-if ruta_activa:
-    agregar_capa_ruta_logistica(mapa, ruta_activa, nombre="Ruta de Abastecimiento")
+
+def _render_selection_legend_strip(legend_items: list[tuple[str, str]]) -> None:
+    if not legend_items:
+        return
+    pills = "".join(
+        f'<span style="display:inline-flex;align-items:center;gap:6px;padding:3px 10px;'
+        f'border-radius:999px;background:rgba(15,23,42,0.06);border:1px solid rgba(100,116,139,0.28);'
+        f'font-size:0.78rem;font-weight:600;white-space:nowrap;">'
+        f'<span style="width:10px;height:10px;border-radius:3px;background:{c_hex};display:inline-block;flex-shrink:0;"></span>'
+        f'{html.escape(lbl)}</span>'
+        for lbl, c_hex in legend_items[:18]
+    )
+    st.markdown(
+        f'<div style="display:flex;flex-wrap:wrap;align-items:center;gap:6px;margin:4px 0 8px 0;">'
+        f'<span style="font-size:0.76rem;font-weight:700;opacity:0.75;margin-right:2px;">Referencias:</span>'
+        f'{pills}</div>',
+        unsafe_allow_html=True,
+    )
+
 
 # ==============================================================================
-# 11. RENDERIZADO, HEADER BRANDING, DISPLAY GMS MÓVIL Y MAPA
+# 11. MODAL DE EXPORTACIÓN / IMPRESIÓN CON VISTA PREVIA Y NUEVA PESTAÑA
+# ==============================================================================
+@st.dialog("📤 Exportar / Imprimir Mapa", width="large")
+def _open_export_modal():
+    encuadre_modal = st.radio(
+        "Encuadre:",
+        options=["Cuenca completa", "Ajustar a selección"],
+        horizontal=True,
+        key="modal_encuadre_export",
+    )
+
+    filas_exp = obtener_filas_exportacion(auto_area_colors=auto_area_colors)
+    png_bytes = generar_imagen_mapa_png(
+        gdf=gdf_completo,
+        auto_area_colors=auto_area_colors,
+        auto_legend=auto_legend,
+        puntos_fijos_list=puntos_fijos,
+        punto_buscado=st.session_state.punto_buscado,
+        es_modo_oscuro=es_modo_oscuro,
+        encuadre=encuadre_modal,
+        filter_provincias=flt_provincias or None,
+    )
+    pdf_bytes = generar_reporte_mapa_pdf(
+        png_bytes=png_bytes,
+        filas_detalle=filas_exp,
+        auto_legend=auto_legend,
+    )
+    resumen_str = (
+        f"Flota en Campo: {len(filtered_equipment)} · "
+        f"Infraestructura Fija: {len(filtered_facilities)} · "
+        f"Áreas visibles: {len(gdf_mapa_visible)}"
+    )
+    printable_html = generar_html_vista_imprimible(
+        png_bytes=png_bytes,
+        filas_detalle=filas_exp,
+        auto_legend=auto_legend,
+        resumen_texto=resumen_str,
+    )
+    html_interactive_bytes = mapa.get_root().render().encode("utf-8")
+
+    st.caption(resumen_str)
+    st.image(png_bytes, use_container_width=True)
+    _render_selection_legend_strip(auto_legend)
+
+    # Botón para abrir vista previa ampliada en nueva pestaña (HTML limpio imprimible)
+    printable_b64 = base64.b64encode(printable_html.encode("utf-8")).decode("ascii")
+    components.html(
+        f"""
+        <div style="display:flex;justify-content:flex-end;margin:2px 0 6px 0;">
+          <button id="btnOpenNewTab" type="button" style="
+            background:#006837;color:#fff;border:none;border-radius:8px;padding:8px 14px;
+            font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;
+            font-size:13px;font-weight:700;cursor:pointer;box-shadow:0 2px 6px rgba(0,0,0,0.12);
+          ">🔍 Abrir vista previa ampliada en nueva pestaña (Imprimir)</button>
+        </div>
+        <script>
+          document.getElementById('btnOpenNewTab').addEventListener('click', function() {{
+            const bytes = Uint8Array.from(atob("{printable_b64}"), c => c.charCodeAt(0));
+            const blob = new Blob([bytes], {{ type: 'text/html;charset=utf-8' }});
+            const url = URL.createObjectURL(blob);
+            window.open(url, '_blank', 'noopener');
+          }});
+        </script>
+        """,
+        height=44,
+    )
+
+    df_exp = pd.DataFrame(
+        [
+            {
+                "Color_Hex": item.get("color", ""),
+                "Area": item.get("area", ""),
+                "Operadora": item.get("operadora", ""),
+                "Provincia": item.get("provincia", ""),
+                "Coordenadas_GMS": item.get("gms", ""),
+                "Latitud": item.get("lat"),
+                "Longitud": item.get("lon"),
+            }
+            for item in filas_exp
+        ]
+    )
+    csv_bytes = df_exp.to_csv(index=False).encode("utf-8-sig")
+
+    c_d1, c_d2, c_d3, c_d4 = st.columns(4)
+    with c_d1:
+        st.download_button(
+            "📄 PDF",
+            data=pdf_bytes,
+            file_name="reporte_petromaps_sullair.pdf",
+            mime="application/pdf",
+            use_container_width=True,
+            type="primary",
+            key="modal_dl_pdf",
+        )
+    with c_d2:
+        st.download_button(
+            "🖼️ PNG",
+            data=png_bytes,
+            file_name="petromaps_sullair.png",
+            mime="image/png",
+            use_container_width=True,
+            key="modal_dl_png",
+        )
+    with c_d3:
+        st.download_button(
+            "🌐 HTML",
+            data=html_interactive_bytes,
+            file_name="petromaps_interactivo_sullair.html",
+            mime="text/html",
+            use_container_width=True,
+            key="modal_dl_html",
+        )
+    with c_d4:
+        st.download_button(
+            "📊 CSV / Excel",
+            data=csv_bytes,
+            file_name="petromaps_areas_sullair.csv",
+            mime="text/csv",
+            use_container_width=True,
+            key="modal_dl_csv",
+        )
+
+
+# ==============================================================================
+# 12. RENDERIZADO PRINCIPAL, NAVEGACIÓN, MODO PRESENTACIÓN Y MAPA
 # ==============================================================================
 if st.session_state.get("ultimo_toast"):
     try:
@@ -1909,14 +2037,13 @@ if os.path.exists(_PETROMAPS_LOGO_PATH):
         _pm_logo_b64 = ""
 
 _logo_img_tag = (
-    f'<img src="data:image/png;base64,{_pm_logo_b64}" alt="PetroMaps" style="height:40px;width:auto;max-height:40px;object-fit:contain;border-radius:8px;flex-shrink:0;" />'
+    f'<img src="data:image/png;base64,{_pm_logo_b64}" alt="PetroMaps" style="height:38px;width:auto;max-height:38px;object-fit:contain;border-radius:8px;flex-shrink:0;" />'
     if _pm_logo_b64
-    else '<span style="font-size:1.75rem;">🛢️</span>'
+    else '<span style="font-size:1.7rem;">🛢️</span>'
 )
 
-_html_export_bytes = mapa.get_root().render().encode("utf-8")
-
 if _pres_mode:
+    _html_pres_bytes = mapa.get_root().render().encode("utf-8")
     st.markdown(
         """
         <style>
@@ -1954,7 +2081,7 @@ if _pres_mode:
     with cp2:
         st.download_button(
             "🌐 Descargar HTML",
-            data=_html_export_bytes,
+            data=_html_pres_bytes,
             file_name="petromaps_interactivo_sullair.html",
             mime="text/html",
             use_container_width=True,
@@ -1965,9 +2092,8 @@ if _pres_mode:
             st.session_state["pm_presentation_mode"] = False
             st.rerun()
 
-    render_interactive_family_bar()
-    # Render directo vía HTML Canvas (sin puente st_folium) para máxima compatibilidad en Android TV y Miracast
-    components.html(_html_export_bytes.decode("utf-8"), height=740, scrolling=False)
+    _render_selection_legend_strip(auto_legend)
+    components.html(_html_pres_bytes.decode("utf-8"), height=740, scrolling=False)
     st.stop()
 
 st.markdown(
@@ -1989,19 +2115,19 @@ st.markdown(
 render_header_summary_popovers(
     filtered_equipment=filtered_equipment,
     filtered_facilities=filtered_facilities,
-    total_areas_activas=len(gdf_simplificado),
-    areas_pintadas_count=len(st.session_state.areas_pintadas),
+    total_areas_activas=len(gdf_mapa_visible),
+    areas_pintadas_count=len(auto_area_colors),
 )
 
 _nav_options = [
-    "🗺️ Mapa Operativo",
-    "🤝 Aportar al Mapa",
-    f"⚠️ Alertas ({len(alerts_live)})",
+    "🗺️ Mapa",
+    "➕ Cargar / Editar",
+    f"🔔 Alertas ({len(alerts_live)})",
 ]
 if st.session_state.usuario == "admin":
-    _nav_options.append("⚙️ Administración de Flotas")
+    _nav_options.append("⚙️ Administración")
 
-_col_nav, _col_pres_btn, _col_html_btn = st.columns([3.4, 1.15, 1.15])
+_col_nav, _col_pres_btn, _col_exp_btn = st.columns([3.3, 1.15, 1.35])
 with _col_nav:
     _active_view = st.radio(
         "Vista PetroMaps:",
@@ -2014,18 +2140,11 @@ with _col_pres_btn:
     if st.button("🖥️ Presentación", use_container_width=True, key="btn_enter_pres", help="Vista limpia a pantalla completa para TV / Proyector"):
         st.session_state["pm_presentation_mode"] = True
         st.rerun()
-with _col_html_btn:
-    st.download_button(
-        "🌐 Bajar HTML",
-        data=_html_export_bytes,
-        file_name="petromaps_interactivo_sullair.html",
-        mime="text/html",
-        use_container_width=True,
-        key="top_dl_html",
-        help="Descargar mapa interactivo autocontenido con capas offline",
-    )
+with _col_exp_btn:
+    if st.button("📤 Exportar / Imprimir", use_container_width=True, key="btn_open_export_modal", help="Vista previa, impresión y descarga en PDF, PNG, HTML o CSV"):
+        _open_export_modal()
 
-if _active_view == "🤝 Aportar al Mapa":
+if _active_view == "➕ Cargar / Editar":
     render_collaborative_tab(
         current_user_name=st.session_state.get("nombre_usuario") or "Usuario SullApps",
         gdf_completo=gdf_completo,
@@ -2034,10 +2153,10 @@ if _active_view == "🤝 Aportar al Mapa":
         col_operadora=COL_OPERADORA,
     )
     st.stop()
-elif _active_view.startswith("⚠️ Alertas"):
+elif _active_view.startswith("🔔 Alertas"):
     render_alerts_tab(current_user_name=st.session_state.get("nombre_usuario") or "Usuario SullApps")
     st.stop()
-elif _active_view == "⚙️ Administración de Flotas" and st.session_state.usuario == "admin":
+elif _active_view == "⚙️ Administración" and st.session_state.usuario == "admin":
     render_admin_fleet_tab(
         current_user_name=st.session_state.get("nombre_usuario") or "Admin",
         sullair_bases=puntos_fijos,
@@ -2045,10 +2164,13 @@ elif _active_view == "⚙️ Administración de Flotas" and st.session_state.usu
         extraer_coordenadas_fn=extraer_coordenadas,
         col_nombre=COL_NOMBRE,
         col_operadora=COL_OPERADORA,
+        actualizar_datos_fn=actualizar_datos,
+        restaurar_backup_fn=restaurar_backup,
     )
     st.stop()
 
-render_interactive_family_bar()
+# Leyenda de colores automática cuando hay operadoras o yacimientos filtrados
+_render_selection_legend_strip(auto_legend)
 
 if st.session_state.ultimas_coordenadas:
     lat_act, lon_act = st.session_state.ultimas_coordenadas
@@ -2064,7 +2186,7 @@ if st.session_state.ultimas_coordenadas:
     btn_color = "#006837" if tiene_op else "#0288d1"
 
     info_detalle = (
-        f"&nbsp;|&nbsp; 🏢 <b>Operadora:</b> <b>{op}</b> &nbsp;|&nbsp; 🛢️ <b>Área:</b> <b>{area}</b>"
+        f"&nbsp;|&nbsp; 🏢 <b>Operadora:</b> <b>{html.escape(str(op))}</b> &nbsp;|&nbsp; 🛢️ <b>Área:</b> <b>{html.escape(str(area))}</b>"
         if tiene_op
         else "&nbsp;|&nbsp; ℹ️ <i>Punto fuera de áreas catastradas</i>"
     )
@@ -2078,121 +2200,31 @@ if st.session_state.ultimas_coordenadas:
     <head>
     <meta charset="utf-8">
     <style>
-        body {{
-            margin: 0;
-            padding: 0;
-            font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif;
-            background: transparent;
-            overflow: hidden;
-        }}
-        .banner {{
-            background-color: {bg_color};
-            color: {text_color};
-            padding: 8px 14px;
-            border-radius: 8px;
-            border: 1px solid {border_color};
-            display: flex;
-            align-items: center;
-            justify-content: space-between;
-            box-sizing: border-box;
-            height: 44px;
-            gap: 10px;
-        }}
-        .info-text {{
-            font-size: 13.5px;
-            line-height: 1.4;
-            display: flex;
-            align-items: center;
-            flex-wrap: nowrap;
-            gap: 6px;
-            white-space: nowrap;
-            overflow: hidden;
-            text-overflow: ellipsis;
-        }}
-        .coords-code {{
-            background: rgba(0,0,0,0.07);
-            padding: 2px 7px;
-            border-radius: 4px;
-            font-weight: 600;
-            font-size: 13px;
-            font-family: monospace;
-        }}
-        .actions-group {{
-            display: flex;
-            align-items: center;
-            gap: 6px;
-            flex-shrink: 0;
-        }}
-        .btn-copy {{
-            background-color: {btn_color};
-            color: white;
-            border: none;
-            padding: 6px 11px;
-            border-radius: 6px;
-            cursor: pointer;
-            font-size: 12.5px;
-            font-weight: 600;
-            white-space: nowrap;
-            transition: all 0.2s ease;
-            box-shadow: 0 1px 3px rgba(0,0,0,0.12);
-            outline: none;
-            text-decoration: none;
-            display: inline-flex;
-            align-items: center;
-            gap: 4px;
-        }}
-        .btn-copy.secondary {{
-            background-color: #ffffff;
-            color: {text_color};
-            border: 1px solid {border_color};
-        }}
-        .btn-copy:hover {{
-            opacity: 0.92;
-            transform: translateY(-1px);
-        }}
+        body {{ margin: 0; padding: 0; font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; background: transparent; overflow: hidden; }}
+        .banner {{ background-color: {bg_color}; color: {text_color}; padding: 8px 14px; border-radius: 8px; border: 1px solid {border_color}; display: flex; align-items: center; justify-content: space-between; box-sizing: border-box; height: 44px; gap: 10px; }}
+        .info-text {{ font-size: 13px; line-height: 1.4; display: flex; align-items: center; flex-wrap: nowrap; gap: 6px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }}
+        .coords-code {{ background: rgba(0,0,0,0.07); padding: 2px 7px; border-radius: 4px; font-weight: 600; font-size: 12.5px; font-family: monospace; }}
+        .actions-group {{ display: flex; align-items: center; gap: 6px; flex-shrink: 0; }}
+        .btn-copy {{ background-color: {btn_color}; color: white; border: none; padding: 5px 10px; border-radius: 6px; cursor: pointer; font-size: 12px; font-weight: 600; white-space: nowrap; text-decoration: none; display: inline-flex; align-items: center; gap: 4px; }}
+        .btn-copy.secondary {{ background-color: #ffffff; color: {text_color}; border: 1px solid {border_color}; }}
         @media (max-width: 640px) {{
-            .banner {{
-                flex-direction: column;
-                align-items: flex-start;
-                height: auto;
-                padding: 8px 10px;
-                gap: 6px;
-            }}
-            .info-text {{
-                white-space: normal;
-                flex-wrap: wrap;
-                font-size: 12.2px;
-                line-height: 1.3;
-            }}
-            .actions-group {{
-                width: 100%;
-                flex-wrap: wrap;
-                gap: 5px;
-            }}
-            .btn-copy {{
-                padding: 5px 9px;
-                font-size: 11.8px;
-            }}
+            .banner {{ flex-direction: column; align-items: flex-start; height: auto; padding: 8px 10px; gap: 6px; }}
+            .info-text {{ white-space: normal; flex-wrap: wrap; font-size: 12px; }}
+            .actions-group {{ width: 100%; flex-wrap: wrap; }}
         }}
     </style>
     </head>
     <body>
     <div class="banner">
         <div class="info-text">
-            <span>📍 <b>Coordenadas Activas (GMS):</b></span>
+            <span>📍 <b>Coordenadas (GMS):</b></span>
             <span class="coords-code">{gms_texto}</span>
             <span>{info_detalle}</span>
         </div>
         <div class="actions-group">
-            <button id="btnCopy" class="btn-copy" type="button" onclick="copyText({gms_json}, 'btnCopy', '📋 Copiar GMS')">
-                📋 Copiar GMS
-            </button>
-            <button id="btnCopyLink" class="btn-copy secondary" type="button" onclick="copyText({gmaps_json}, 'btnCopyLink', '🔗 Link Maps')">
-                🔗 Link Maps
-            </button>
-            <a href="{gmaps_pin_url}" target="_blank" rel="noopener" class="btn-copy secondary" title="Abrir pin exacto en Google Maps">
-                🗺️ Maps ↗
-            </a>
+            <button id="btnCopy" class="btn-copy" type="button" onclick="copyText({gms_json}, 'btnCopy', '📋 Copiar GMS')">📋 Copiar GMS</button>
+            <button id="btnCopyLink" class="btn-copy secondary" type="button" onclick="copyText({gmaps_json}, 'btnCopyLink', '🔗 Link Maps')">🔗 Link Maps</button>
+            <a href="{gmaps_pin_url}" target="_blank" rel="noopener" class="btn-copy secondary">🗺️ Maps ↗</a>
         </div>
     </div>
     <script>
@@ -2203,56 +2235,31 @@ if st.session_state.ultimas_coordenadas:
             textarea.value = text;
             textarea.setAttribute('readonly', '');
             textarea.style.position = 'fixed';
-            textarea.style.left = '0';
-            textarea.style.top = '0';
             textarea.style.opacity = '0';
             document.body.appendChild(textarea);
-            textarea.focus();
             textarea.select();
-            textarea.setSelectionRange(0, textarea.value.length);
             success = document.execCommand('copy');
             document.body.removeChild(textarea);
-        }} catch (e) {{
-            success = false;
-        }}
+        }} catch (e) {{ success = false; }}
         if (!success && navigator.clipboard && window.isSecureContext) {{
-            navigator.clipboard.writeText(text).then(function() {{
-                showSuccess(btnId, originalLabel);
-            }}).catch(function(err) {{
-                console.warn('Clipboard API:', err);
-            }});
-        }} else if (success) {{
-            showSuccess(btnId, originalLabel);
-        }}
+            navigator.clipboard.writeText(text).then(() => showSuccess(btnId, originalLabel));
+        }} else if (success) {{ showSuccess(btnId, originalLabel); }}
     }};
-
     function showSuccess(btnId, originalLabel) {{
         const btn = document.getElementById(btnId);
-        if (btn) {{
-            btn.innerText = '✅ ¡Copiado!';
-            setTimeout(function() {{
-                btn.innerText = originalLabel;
-            }}, 2000);
-        }}
+        if (btn) {{ btn.innerText = '✅ ¡Copiado!'; setTimeout(() => {{ btn.innerText = originalLabel; }}, 2000); }}
     }}
     </script>
     </body>
     </html>
     """
-    components.html(banner_html, height=78)
-else:
-    st.info(
-        "📍 **Coordenadas Activas:** Tocá un área en el mapa, usá el listado rápido inferior o buscá por enlace/coordenadas en el menú lateral."
-    )
+    components.html(banner_html, height=74)
 
-# Renderizado de Folium sin parpadeo: NO pedir center/zoom en returned_objects
-# evita que cada pan o zoom dispare un rerun de Streamlit. Solo enviamos center/zoom
-# explícitamente cuando hubo una búsqueda, selección o reset programático.
 _folium_kwargs = {
     "key": "mapa_folium",
     "width": None,
     "use_container_width": True,
-    "height": 600,
+    "height": 630,
     "returned_objects": ["last_active_drawing", "last_clicked", "last_object_clicked"],
 }
 if st.session_state.get("_skip_viewport_sync", False):
@@ -2262,7 +2269,6 @@ if st.session_state.get("_skip_viewport_sync", False):
 _map_ret = st_folium(mapa, **_folium_kwargs)
 st.session_state._skip_viewport_sync = False
 
-# Detectar clic sobre cualquier pin de equipo o planta fija para abrir su ficha completa
 if isinstance(_map_ret, dict):
     _obj_clk = _map_ret.get("last_object_clicked")
     if isinstance(_obj_clk, dict) and _obj_clk.get("lat") is not None and _obj_clk.get("lng") is not None:
@@ -2289,193 +2295,3 @@ if st.session_state.get("pm_selected_pin"):
         col_nombre=COL_NOMBRE,
         col_operadora=COL_OPERADORA,
     )
-
-# ==============================================================================
-# 12. CONSTRUCTOR INTUITIVO DE LISTADO + EXPORTACIÓN (PNG, PDF, CSV)
-# ==============================================================================
-st.markdown("---")
-
-todas_areas_catalogo = [a for a in lista_areas if a != "TODAS"]
-seleccion_actual_nombres = [a for a in st.session_state.areas_pintadas.keys() if a in todas_areas_catalogo]
-multiselect_key = f"ms_listado_areas_{st.session_state.get('_sync_multiselect_nonce', 0)}"
-
-with st.expander(f"📋 Armar Listado de Áreas para Imprimir / Exportar ({len(st.session_state.areas_pintadas)} seleccionadas)", expanded=True):
-    st.caption(
-        "Elegí áreas directamente desde esta lista (ideal en celular o zonas chicas) o tocá polígonos en el mapa. "
-        "Todo lo tildado acá se pinta en el mapa y sale en el reporte PDF/CSV."
-    )
-    elegidas_ms = st.multiselect(
-        "Áreas incluidas en el listado:",
-        options=todas_areas_catalogo,
-        default=seleccion_actual_nombres,
-        key=multiselect_key,
-        placeholder="Buscá y tildá áreas para sumar o quitar del listado...",
-    )
-
-    if set(elegidas_ms) != set(seleccion_actual_nombres):
-        nuevo_dic = {
-            k: v for k, v in st.session_state.areas_pintadas.items() if k not in todas_areas_catalogo
-        }
-        color_pincel_act = st.session_state.get("color_activo_hex", "#2B5B84")
-        for nom_a in elegidas_ms:
-            if nom_a in st.session_state.areas_pintadas:
-                nuevo_dic[nom_a] = st.session_state.areas_pintadas[nom_a]
-            else:
-                info_a = lookup_areas.get(nom_a, {})
-                nuevo_dic[nom_a] = {
-                    "color": color_pincel_act,
-                    "operadora": info_a.get("operador", "Sin operadora"),
-                    "lat": info_a.get("lat"),
-                    "lon": info_a.get("lon"),
-                    "gms": info_a.get("gms", ""),
-                }
-        st.session_state.areas_pintadas = nuevo_dic
-        st.rerun()
-
-    if st.session_state.areas_pintadas:
-        c_list_info, c_list_clr = st.columns([3, 1])
-        with c_list_info:
-            st.caption("💡 Tip: Para eliminar un área puntual sin usar el mapa, hacé clic en la **×** de su etiqueta arriba.")
-        with c_list_clr:
-            if st.button("🧹 Vaciar listado", key="btn_vaciar_listado_export", use_container_width=True):
-                st.session_state.areas_pintadas = {}
-                st.session_state._sync_multiselect_nonce += 1
-                st.rerun()
-
-col_exp_title, col_exp_zoom = st.columns([2.2, 1.8])
-with col_exp_title:
-    st.subheader(f"📥 Exportar Mapa y Reporte ({len(st.session_state.areas_pintadas)} áreas)")
-with col_exp_zoom:
-    encuadre_export = st.radio(
-        "Encuadre al exportar imagen/PDF:",
-        options=["Cuenca completa", "Ajustar a áreas seleccionadas"],
-        horizontal=True,
-        key="radio_encuadre_export",
-    )
-
-filas_export = obtener_filas_exportacion()
-png_mapa_bytes = generar_imagen_mapa_png(
-    gdf=gdf_completo,
-    areas_pintadas=st.session_state.areas_pintadas,
-    area_elegida=st.session_state.area_elegida,
-    operadora_elegida=st.session_state.operadora_elegida,
-    puntos_fijos_list=puntos_fijos,
-    punto_buscado=st.session_state.punto_buscado,
-    es_modo_oscuro=es_modo_oscuro,
-    encuadre=encuadre_export,
-)
-pdf_reporte_bytes = generar_reporte_mapa_pdf(
-    png_bytes=png_mapa_bytes,
-    filas_detalle=filas_export,
-)
-
-# Reutilizar el HTML autocontenido ya renderizado arriba (con LayerControl y tooltips)
-c_dl1, c_dl2, c_dl3, c_dl4 = st.columns(4)
-with c_dl1:
-    st.download_button(
-        "🌐 Descargar Mapa Interactivo (HTML)",
-        data=_html_export_bytes,
-        file_name="petromaps_interactivo_sullair.html",
-        mime="text/html",
-        use_container_width=True,
-        type="primary",
-    )
-with c_dl2:
-    st.download_button(
-        "🖼️ Imagen (PNG)",
-        data=png_mapa_bytes,
-        file_name="petromaps_areas_sullair.png",
-        mime="image/png",
-        use_container_width=True,
-    )
-with c_dl3:
-    st.download_button(
-        "📄 Reporte (PDF)",
-        data=pdf_reporte_bytes,
-        file_name="reporte_petromaps_sullair.pdf",
-        mime="application/pdf",
-        use_container_width=True,
-    )
-with c_dl4:
-    df_export = pd.DataFrame(
-        [
-            {
-                "Color_Hex": item.get("color", ""),
-                "Area": item.get("area", ""),
-                "Operadora": item.get("operadora", ""),
-                "Coordenadas_GMS": item.get("gms", ""),
-                "Latitud": item.get("lat"),
-                "Longitud": item.get("lon"),
-            }
-            for item in filas_export
-        ]
-    )
-    csv_data = df_export.to_csv(index=False).encode("utf-8")
-    st.download_button(
-        "📥 Cuadro (CSV)",
-        data=csv_data,
-        file_name="detalle_areas_seleccionadas.csv",
-        mime="text/csv",
-        use_container_width=True,
-    )
-
-if st.session_state.areas_pintadas:
-    filas_html = []
-    for nombre, data in st.session_state.areas_pintadas.items():
-        color_hex = data.get("color", "#2B5B84")
-        operadora = data.get("operadora", "Sin operadora")
-        gms = data.get("gms", "")
-        lat_val = data.get("lat")
-        lon_val = data.get("lon")
-        lat_str = f"{float(lat_val):.5f}" if (lat_val is not None and not pd.isna(lat_val)) else "-"
-        lon_str = f"{float(lon_val):.5f}" if (lon_val is not None and not pd.isna(lon_val)) else "-"
-
-        color_badge = (
-            f'<span style="display:inline-block; width:18px; height:18px; border-radius:50%; '
-            f'background-color:{color_hex}; border:1.5px solid #222; vertical-align:middle; '
-            f'box-shadow: 0 0 3px rgba(0,0,0,0.3);" title="{color_hex}"></span>'
-        )
-
-        filas_html.append(
-            {
-                "Color": color_badge,
-                "Área / Locación": f"<b>{nombre}</b>",
-                "Operadora": operadora,
-                "Coordenadas (GMS)": f"<code>{gms}</code>",
-                "Latitud": lat_str,
-                "Longitud": lon_str,
-            }
-        )
-
-    df_html = pd.DataFrame(filas_html)
-    raw_html_table = df_html.to_html(escape=False, index=False)
-
-    styled_table = f"""
-    <div style="overflow-x: auto; border: 1px solid rgba(128, 128, 128, 0.2); border-radius: 8px; margin-top: 12px; margin-bottom: 20px;">
-        <style>
-            .tabla-detalle {{
-                width: 100%;
-                border-collapse: collapse;
-                font-family: inherit;
-                font-size: 0.95rem;
-            }}
-            .tabla-detalle th {{
-                background-color: rgba(0, 104, 55, 0.10);
-                padding: 10px 14px;
-                text-align: left;
-                border-bottom: 2px solid rgba(0, 104, 55, 0.25);
-                font-weight: 600;
-            }}
-            .tabla-detalle td {{
-                padding: 10px 14px;
-                border-bottom: 1px solid rgba(128, 128, 128, 0.15);
-                vertical-align: middle;
-            }}
-            .tabla-detalle tr:hover {{
-                background-color: rgba(0, 104, 55, 0.04);
-            }}
-        </style>
-        {raw_html_table.replace('<table border="1" class="dataframe">', '<table class="tabla-detalle">')}
-    </div>
-    """
-    st.markdown(styled_table, unsafe_allow_html=True)

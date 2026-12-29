@@ -708,9 +708,11 @@ def inject_custom_css() -> None:
         /* Keep header minimal & transparent while guaranteeing sidebar toggle stays visible & clickable on desktop & mobile */
         header[data-testid="stHeader"] {{
             background: transparent !important;
-            height: 2.85rem !important;
+            height: 3.1rem !important;
+            min-height: 3.1rem !important;
+            overflow: visible !important;
             pointer-events: none !important;
-            z-index: 999990 !important;
+            z-index: 2147483000 !important;
         }}
         header[data-testid="stHeader"] [data-testid="stToolbar"],
         [data-testid="collapsedControl"],
@@ -720,7 +722,7 @@ def inject_custom_css() -> None:
             pointer-events: auto !important;
             visibility: visible !important;
             opacity: 1 !important;
-            z-index: 999999 !important;
+            z-index: 2147483600 !important;
         }}
         [data-testid="collapsedControl"],
         [data-testid="stSidebarCollapsedControl"],
@@ -729,15 +731,33 @@ def inject_custom_css() -> None:
             align-items: center !important;
             justify-content: center !important;
             position: fixed !important;
-            top: 0.55rem !important;
-            left: 0.65rem !important;
+            top: 0.7rem !important;
+            left: 0.7rem !important;
             background: #FFFFFF !important;
-            border: 1.5px solid #006837 !important;
+            border: 2px solid #006837 !important;
             border-radius: 10px !important;
-            box-shadow: 0 3px 10px rgba(0, 104, 55, 0.22) !important;
+            box-shadow: 0 4px 14px rgba(0, 104, 55, 0.28) !important;
             color: #006837 !important;
-            min-width: 2.35rem !important;
-            min-height: 2.35rem !important;
+            min-width: 2.55rem !important;
+            min-height: 2.55rem !important;
+            width: 2.55rem !important;
+            height: 2.55rem !important;
+        }}
+        @media (max-width: 768px) {{
+            [data-testid="collapsedControl"],
+            [data-testid="stSidebarCollapsedControl"],
+            [data-testid="stExpandSidebarButton"] {{
+                top: 0.65rem !important;
+                left: 0.65rem !important;
+                min-width: 2.75rem !important;
+                min-height: 2.75rem !important;
+                width: 2.75rem !important;
+                height: 2.75rem !important;
+                box-shadow: 0 4px 16px rgba(0, 0, 0, 0.28) !important;
+            }}
+            section[data-testid="stSidebar"] {{
+                z-index: 2147483610 !important;
+            }}
         }}
         header[data-testid="stHeader"] button,
         [data-testid="collapsedControl"] button,

@@ -453,8 +453,42 @@ def delete_equipment(eq_id: str) -> None:
 
 
 # ==============================================================================
-# BASES SULLAIR
+# BASES SULLAIR ARGENTINA (Todo el país, separables por capa Cuenca NQN vs País)
 # ==============================================================================
+DEFAULT_SULLAIR_BASES_ALL: List[Dict[str, Any]] = [
+    {"id": "base_neuquen", "nombre": "Base Sullair Neuquén", "categoria": "Base Central · Alquileres", "region": "Cuenca Neuquina", "direccion": "Industriales Neuquinos 2920, Neuquén", "lat": -38.903778, "lon": -68.086028, "coords_raw": "38°54'13.6\"S 68°05'09.7\"W", "color": "#009639"},
+    {"id": "base_anelo", "nombre": "Base Sullair Añelo", "categoria": "Base Operativa · Alquileres", "region": "Cuenca Neuquina", "direccion": "Parque Industrial Municipal de Añelo, Neuquén", "lat": -38.339444, "lon": -68.821639, "coords_raw": "38°20'22.0\"S 68°49'17.9\"W", "color": "#009639"},
+    {"id": "base_caba_central", "nombre": "Sullair CABA — Oficina Central", "categoria": "Administración y Ventas", "region": "Resto del País", "direccion": "Gonçalves Días 1145, CABA", "lat": -34.651200, "lon": -58.382100, "coords_raw": "34°39'04.3\"S 58°22'55.6\"W", "color": "#009639"},
+    {"id": "base_caba_alquiler", "nombre": "Sullair CABA — Oficina Alquiler", "categoria": "Alquileres", "region": "Resto del País", "direccion": "Pedro de Luján 2415, CABA", "lat": -34.655800, "lon": -58.390500, "coords_raw": "34°39'20.9\"S 58°23'25.8\"W", "color": "#009639"},
+    {"id": "base_panamericana", "nombre": "Base Sullair Panamericana", "categoria": "Alquileres", "region": "Resto del País", "direccion": "Colectora Este esq. España, GBA", "lat": -34.482900, "lon": -58.617400, "coords_raw": "34°28'58.4\"S 58°37'02.6\"W", "color": "#009639"},
+    {"id": "base_comodoro", "nombre": "Base Sullair Comodoro Rivadavia", "categoria": "Alquileres", "region": "Resto del País", "direccion": "Ruta 26 km 1.11, Chubut", "lat": -45.887800, "lon": -67.532200, "coords_raw": "45°53'16.1\"S 67°31'55.9\"W", "color": "#009639"},
+    {"id": "base_bahia_blanca", "nombre": "Base Sullair Bahía Blanca", "categoria": "Alquileres", "region": "Resto del País", "direccion": "Félix Frías 245, Buenos Aires", "lat": -38.742100, "lon": -62.256800, "coords_raw": "38°44'31.6\"S 62°15'24.5\"W", "color": "#009639"},
+    {"id": "base_mendoza", "nombre": "Base Sullair Mendoza", "categoria": "Alquileres", "region": "Resto del País", "direccion": "Carril Rodríguez Peña 4457, Maipú, Mendoza", "lat": -32.948200, "lon": -68.789600, "coords_raw": "32°56'53.5\"S 68°47'22.6\"W", "color": "#009639"},
+    {"id": "base_cordoba", "nombre": "Base Sullair Córdoba", "categoria": "Alquileres y Ventas", "region": "Resto del País", "direccion": "Av. Circunvalación Colectora Sur, Córdoba", "lat": -31.464800, "lon": -64.173100, "coords_raw": "31°27'53.3\"S 64°10'23.2\"W", "color": "#009639"},
+    {"id": "base_salta", "nombre": "Base Sullair Salta", "categoria": "Alquileres y Ventas", "region": "Resto del País", "direccion": "Av. J. F. Kennedy, Ruta Nac. 51 km 2.5, Salta", "lat": -24.842400, "lon": -65.454700, "coords_raw": "24°50'32.6\"S 65°27'16.9\"W", "color": "#009639"},
+    {"id": "base_san_juan", "nombre": "Base Sullair San Juan", "categoria": "Alquileres", "region": "Resto del País", "direccion": "Ruta 40 y Calle 8 Lateral Oeste, San Juan", "lat": -31.653100, "lon": -68.558200, "coords_raw": "31°39'11.2\"S 68°33'29.5\"W", "color": "#009639"},
+    {"id": "base_tucuman", "nombre": "Base Sullair Tucumán", "categoria": "Alquileres", "region": "Resto del País", "direccion": "Ruta Nacional 9 km 1286, Tucumán", "lat": -26.866500, "lon": -65.174300, "coords_raw": "26°51'59.4\"S 65°10'27.5\"W", "color": "#009639"},
+    {"id": "base_mar_del_plata", "nombre": "Base Sullair Mar del Plata", "categoria": "Alquileres", "region": "Resto del País", "direccion": "Ruta Nacional 226 km 7.5, Mar del Plata", "lat": -37.962400, "lon": -57.648900, "coords_raw": "37°57'44.6\"S 57°38'56.0\"W", "color": "#009639"},
+    {"id": "base_olavarria", "nombre": "Base Sullair Olavarría", "categoria": "Alquileres", "region": "Resto del País", "direccion": "Ruta 226 km 291, Buenos Aires", "lat": -36.874200, "lon": -60.292100, "coords_raw": "36°52'27.1\"S 60°17'31.6\"W", "color": "#009639"},
+]
+
+
+def load_all_sullair_bases() -> List[Dict[str, Any]]:
+    """Carga las bases de Sullair combinando puntos_fijos.json (personalizaciones) con el catálogo nacional completo."""
+    saved = _read_local_json(_FILE_BASES, [])
+    by_id: Dict[str, Dict[str, Any]] = {}
+    for b in DEFAULT_SULLAIR_BASES_ALL:
+        by_id[b["id"]] = dict(b)
+    if isinstance(saved, list):
+        for b in saved:
+            bid = str(b.get("id") or _slugify(b.get("nombre", "base")))
+            merged = dict(by_id.get(bid, {}))
+            merged.update(b)
+            merged.setdefault("region", "Cuenca Neuquina" if ("neuqu" in bid or "anelo" in bid) else "Resto del País")
+            by_id[bid] = merged
+    return list(by_id.values())
+
+
 def save_sullair_bases(bases: List[Dict[str, Any]]) -> None:
     _write_local_json(_FILE_BASES, bases)
     sb_url, headers = _sb_config()

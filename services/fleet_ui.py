@@ -45,11 +45,14 @@ from .geo_helpers import (
     resolve_area_operadora,
 )
 from .gis_facilities_sync import (
+    NACION_CONCESIONES_DIRECT_ZIP_URL,
     NACION_RES319_DIRECT_CSV_URL,
     WMS_NEUQUEN_LAYERS,
     WMS_NEUQUEN_URL,
     import_nacion_facilities_from_file,
+    sanitize_all_stored_facilities,
     sync_gis_facilities,
+    sync_national_areas_cuenca_neuquina,
 )
 from .hp_kml_sync import HP_KML_URL, sync_hp_kml_to_store
 from .salesforce_import import import_companies_from_salesforce_file
@@ -142,41 +145,74 @@ def _resolve_live_author_avatar(autor: str, saved_avatar: str, saved_color: str)
 def filter_fleet_and_facilities(
     equipment_list: List[Dict[str, Any]],
     fixed_facilities: List[Dict[str, Any]],
+    show_mobile_fleet: bool = True,
     show_inactive_or_base: bool = False,
     filter_operadoras: Optional[List[str]] = None,
     filter_yacimientos: Optional[List[str]] = None,
     filter_mobile_families: Optional[List[str]] = None,
     filter_fixed_subtypes: Optional[List[str]] = None,
-    show_fixed_facilities: bool = True,
-    show_warehouses: bool = True,
+    show_fixed_manual: bool = True,
+    show_fixed_gis: bool = False,
+    area_provincia_map: Optional[Dict[str, str]] = None,
+    filter_provincias: Optional[List[str]] = None,
 ) -> tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
     """
     Aplica todos los filtros activos en Python (antes de dibujar en Folium) para que
     tanto el mapa como los badges desglosables del header reflejen exactamente el mismo universo.
+    Al abrir: Flota móvil ON, Instalaciones manuales ON, GIS masivo OFF (se activa si el usuario
+    enciende el toggle o filtra explícitamente una operadora/yacimiento).
     """
     op_set = {s.strip().lower() for s in (filter_operadoras or []) if s}
     yac_set = {s.strip().lower() for s in (filter_yacimientos or []) if s}
+    prov_set = {s.strip().lower() for s in (filter_provincias or []) if s}
     fam_set = set(filter_mobile_families) if filter_mobile_families is not None else None
     sub_set = set(filter_fixed_subtypes) if filter_fixed_subtypes is not None else None
+    ap_map = area_provincia_map or {}
+
+    def _matches_prov(rec: Dict[str, Any]) -> bool:
+        if not prov_set:
+            return True
+        yac_k = str(rec.get("yacimiento") or "").strip().lower()
+        p = str(ap_map.get(yac_k) or "").strip().lower()
+        if p:
+            return p in prov_set
+        lat = rec.get("lat")
+        lon = rec.get("lon")
+        if lat is not None and lon is not None:
+            lat_f, lon_f = float(lat), float(lon)
+            if lat_f > -37.25:
+                inferred = "mendoza" if lon_f < -68.4 else "la pampa"
+            elif lon_f > -68.05 and lat_f < -37.5:
+                inferred = "río negro"
+            else:
+                inferred = "neuquén"
+            return inferred in prov_set
+        return True
 
     filt_eq: List[Dict[str, Any]] = []
-    for eq in equipment_list or []:
-        if not eq.get("visible", True):
-            continue
-        estado = str(eq.get("estado") or "activo").lower()
-        if not show_inactive_or_base and estado in ("inactivo", "en_base"):
-            continue
-        fam = str(eq.get("familia") or "Perforador (RIG)").strip()
-        if fam_set is not None and fam not in fam_set:
-            continue
-        emp_low = str(eq.get("empresa") or "").strip().lower()
-        op_low = str(eq.get("operadora") or "").strip().lower()
-        if op_set and (emp_low not in op_set and op_low not in op_set):
-            continue
-        yac_low = str(eq.get("yacimiento") or "").strip().lower()
-        if yac_set and yac_low not in yac_set:
-            continue
-        filt_eq.append(eq)
+    if show_mobile_fleet:
+        for eq in equipment_list or []:
+            if not eq.get("visible", True):
+                continue
+            estado = str(eq.get("estado") or "activo").lower()
+            if not show_inactive_or_base and estado in ("inactivo", "en_base"):
+                continue
+            fam = str(eq.get("familia") or "Perforador (RIG)").strip()
+            if fam_set is not None and fam not in fam_set:
+                continue
+            emp_low = str(eq.get("empresa") or "").strip().lower()
+            op_low = str(eq.get("operadora") or "").strip().lower()
+            if op_set and (emp_low not in op_set and op_low not in op_set):
+                continue
+            yac_low = str(eq.get("yacimiento") or "").strip().lower()
+            if yac_set and yac_low not in yac_set:
+                continue
+            if not _matches_prov(eq):
+                continue
+            filt_eq.append(eq)
+
+    # Si el usuario filtró explícitamente por operadora o yacimiento, incluir GIS aunque el toggle global esté apagado
+    effective_gis = show_fixed_gis or bool(op_set) or bool(yac_set)
 
     filt_fac: List[Dict[str, Any]] = []
     for fac in fixed_facilities or []:
@@ -184,11 +220,13 @@ def filter_fleet_and_facilities(
             continue
         if fac.get("lat") is None or fac.get("lon") is None:
             continue
+        src = str(fac.get("fuente_datos") or "manual").strip().lower()
+        is_manual = (src == "manual")
+        if is_manual and not show_fixed_manual:
+            continue
+        if not is_manual and not effective_gis:
+            continue
         ftipo = str(fac.get("tipo") or "Otra Instalación Fija").strip()
-        if ftipo == "Almacén" and not show_warehouses:
-            continue
-        if ftipo != "Almacén" and not show_fixed_facilities:
-            continue
         if sub_set is not None and ftipo not in sub_set:
             continue
         emp_low = str(fac.get("empresa") or "").strip().lower()
@@ -197,6 +235,8 @@ def filter_fleet_and_facilities(
             continue
         yac_low = str(fac.get("yacimiento") or "").strip().lower()
         if yac_set and yac_low not in yac_set:
+            continue
+        if not _matches_prov(fac):
             continue
         filt_fac.append(fac)
 
@@ -274,7 +314,7 @@ def render_header_summary_popovers(
         with st.popover(f"Áreas: {total_areas_activas}", use_container_width=True):
             st.markdown("**Áreas hidrocarburíferas**")
             st.markdown(f"- Áreas en vista actual: **{total_areas_activas}**")
-            st.markdown(f"- Áreas pintadas en listado: **{areas_pintadas_count}**")
+            st.markdown(f"- Áreas destacadas por selección: **{areas_pintadas_count}**")
 
 
 def add_fleet_and_bases_layers_to_map(
@@ -285,7 +325,8 @@ def add_fleet_and_bases_layers_to_map(
     col_nombre: str = "nombre",
     col_operadora: str = "operador",
     show_sullair_bases: bool = True,
-    show_future_new: bool = True,
+    show_sullair_nacional: bool = False,
+    show_future_new: bool = False,
     show_inactive_or_base: bool = False,
     filter_companies: Optional[List[str]] = None,
     filter_families: Optional[List[str]] = None,
@@ -298,51 +339,68 @@ def add_fleet_and_bases_layers_to_map(
 ) -> None:
     """
     Agrega al mapa Folium:
-    1. Capa independiente 'Bases Sullair Argentina' (prendible/apagable).
+    1. Capas independientes de Bases Sullair: Cuenca Neuquina (ON) y Resto del País (OFF por defecto).
     2. Una capa por cada Empresa (tratando a H&P igual que a cualquier otra empresa).
     3. Capa independiente 'Próximas Locaciones (NEW)' con estilo visual diferenciado.
-    4. LayerControl interactivo (se conserva 100% en la exportación HTML offline).
+    4. Capas independientes de Plantas Fijas y Almacenes.
+    5. Capas WMS oficiales de Neuquén (apagadas por defecto).
+    6. LayerControl interactivo (se conserva 100% en la exportación HTML offline).
     """
-    # 1. Capa independiente: Bases Sullair Argentina
-    fg_sullair = folium.FeatureGroup(name="🏢 Bases Sullair Argentina", show=show_sullair_bases)
-    for pf in sullair_bases or []:
+    bases_nqn = [b for b in (sullair_bases or []) if str(b.get("region") or "Cuenca Neuquina") == "Cuenca Neuquina"]
+    bases_pais = [b for b in (sullair_bases or []) if str(b.get("region") or "Cuenca Neuquina") != "Cuenca Neuquina"]
+
+    def _add_base_marker(pf: Dict[str, Any], target_fg: folium.FeatureGroup) -> None:
         try:
             lat = float(pf["lat"])
             lon = float(pf["lon"])
         except (KeyError, TypeError, ValueError):
-            continue
+            return
         yac, op = resolve_area_operadora(lat, lon, gdf_completo, col_nombre, col_operadora)
+        det = str(pf.get("direccion") or pf.get("coords_raw") or "")
         tt = build_pin_tooltip_html(
             title=str(pf.get("nombre", "Base Sullair")),
             empresa="Sullair Argentina",
             familia="Base / Logística",
+            subtipo_display=str(pf.get("categoria", "Base Sullair")),
             lat=lat,
             lon=lon,
             sullair_bases=sullair_bases,
             estado="activo",
-            yacimiento=yac or str(pf.get("categoria", "Base Sullair")),
+            yacimiento=yac or str(pf.get("region", "Argentina")),
             operadora=op or "Sullair Argentina S.A.",
-            detalles=str(pf.get("coords_raw", "")),
+            detalles=det,
         )
         pop = build_pin_popup_html(
             title=str(pf.get("nombre", "Base Sullair")),
             empresa="Sullair Argentina",
             familia="Base / Logística",
+            subtipo_display=str(pf.get("categoria", "Base Sullair")),
             lat=lat,
             lon=lon,
             sullair_bases=sullair_bases,
             estado="activo",
-            yacimiento=yac or str(pf.get("categoria", "Base Sullair")),
+            yacimiento=yac or str(pf.get("region", "Argentina")),
             operadora=op or "Sullair Argentina S.A.",
-            detalles=str(pf.get("coords_raw", "")),
+            detalles=det,
         )
         folium.Marker(
             location=[lat, lon],
             tooltip=folium.Tooltip(tt, sticky=True),
             popup=folium.Popup(pop, max_width=350),
-            icon=build_svg_pin_icon("Base / Logística", is_future=False, estado="activo", label_badge=str(pf.get("nombre", ""))[:14]),
-        ).add_to(fg_sullair)
-    fg_sullair.add_to(mapa)
+            icon=build_svg_pin_icon("Base / Logística", is_future=False, estado="activo", label_badge=str(pf.get("nombre", ""))[:16]),
+        ).add_to(target_fg)
+
+    if bases_nqn:
+        fg_sullair_nqn = folium.FeatureGroup(name=f"🏢 Bases Sullair — Cuenca Neuquina ({len(bases_nqn)})", show=show_sullair_bases)
+        for pf in bases_nqn:
+            _add_base_marker(pf, fg_sullair_nqn)
+        fg_sullair_nqn.add_to(mapa)
+
+    if bases_pais:
+        fg_sullair_pais = folium.FeatureGroup(name=f"🇦🇷 Bases Sullair — Resto del País ({len(bases_pais)})", show=show_sullair_nacional)
+        for pf in bases_pais:
+            _add_base_marker(pf, fg_sullair_pais)
+        fg_sullair_pais.add_to(mapa)
 
     # 2. Filtrar equipos según controles del sidebar
     comp_set = set(filter_companies) if filter_companies else None
@@ -1280,6 +1338,8 @@ def render_admin_fleet_tab(
     extraer_coordenadas_fn: Callable,
     col_nombre: str = "nombre",
     col_operadora: str = "operador",
+    actualizar_datos_fn: Optional[Callable] = None,
+    restaurar_backup_fn: Optional[Callable] = None,
 ) -> None:
     """Panel de Administración completo: Equipos, Empresas (+Salesforce), Bases Sullair y Sync H&P."""
     st.markdown("### ⚙️ Panel de Administración de Flotas y Cartografía")
@@ -1511,27 +1571,57 @@ def render_admin_fleet_tab(
         with cg2:
             chk_sync_nac = st.checkbox("Incluir Nación (CKAN datos.gob.ar · Res. 319/93)", value=True, key="adm_chk_gis_nac")
 
-        cb_gis1, cb_gis2 = st.columns(2)
+        cb_gis1, cb_gis2, cb_gis3 = st.columns(3)
         with cb_gis1:
-            if st.button("🔄 Sincronizar Instalaciones GIS (Neuquén + Nación)", type="primary", use_container_width=True, key="adm_btn_sync_gis"):
+            if st.button("🔄 Sincronizar Instalaciones GIS", type="primary", use_container_width=True, key="adm_btn_sync_gis"):
                 with st.spinner("Consultando Neuquén WFS y Nación CKAN (respetando registros manuales)..."):
                     res_gis = sync_gis_facilities(sync_neuquen=chk_sync_nqn, sync_nacion=chk_sync_nac)
                 if res_gis.get("ok"):
                     st.success(
                         f"✅ Sync GIS finalizada: **{res_gis['inserted']} nuevas**, **{res_gis['updated']} actualizadas**, "
-                        f"**{res_gis['skipped_dup']} omitidas** (duplicados o aportes manuales protegidos)."
+                        f"**{res_gis['skipped_dup']} omitidas**."
                     )
                     st.rerun()
                 else:
                     st.warning("No se pudo conectar con ninguna fuente GIS en este momento. Revisá el estado por fuente arriba.")
         with cb_gis2:
-            if st.button("🧹 Migrar y Reclasificar Instalaciones Fijas", use_container_width=True, key="adm_btn_migrate_fac"):
+            if st.button("🧹 Migrar y Reclasificar Fijas", use_container_width=True, key="adm_btn_migrate_fac"):
                 m_res = migrate_and_classify_fixed_facilities()
                 st.success(
-                    f"✅ Migración idempotente completada: **{m_res['migrated_from_equipment']} migradas desde equipos**, "
-                    f"**{m_res['reclassified']} reclasificadas / normalizadas**."
+                    f"✅ Migración completada: **{m_res['migrated_from_equipment']} migradas**, **{m_res['reclassified']} reclasificadas**."
                 )
                 st.rerun()
+        with cb_gis3:
+            if st.button("✨ Sanear Tildes / Mojibake", use_container_width=True, key="adm_btn_sanitize_utf8"):
+                s_res = sanitize_all_stored_facilities()
+                st.success(f"✅ Saneamiento finalizado: **{s_res['fixed']} registros corregidos** de {s_res['checked']} revisados.")
+                st.rerun()
+
+        st.markdown("---")
+        st.markdown("#### 🗺️ Áreas Hidrocarburíferas Nacionales (Río Negro, La Pampa y Sur de Mendoza)")
+        st.caption("Complementa el shapefile provincial de Neuquén con las concesiones nacionales de la Cuenca Neuquina.")
+        ca_n1, ca_n2 = st.columns(2)
+        with ca_n1:
+            if st.button("🌍 Sincronizar Áreas Nacionales (CKAN)", use_container_width=True, key="adm_btn_sync_areas_nac"):
+                with st.spinner("Descargando concesiones de explotación de la Cuenca Neuquina..."):
+                    res_an = sync_national_areas_cuenca_neuquina()
+                if res_an.get("ok"):
+                    st.success(f"✅ Cargadas **{res_an['count']} áreas** fuera de Neuquén: {res_an.get('by_provincia', {})}.")
+                    st.cache_data.clear()
+                    st.rerun()
+                else:
+                    st.warning(f"⚠️ {res_an.get('error', 'No se pudo descargar.')}")
+        with ca_n2:
+            st.markdown(f"[⬇️ Descargar ZIP oficial Concesiones]({NACION_CONCESIONES_DIRECT_ZIP_URL})")
+            up_an = st.file_uploader("O subir ZIP de Concesiones manualmente:", type=["zip"], key="adm_up_areas_nac")
+            if up_an is not None and st.button("Procesar ZIP de Áreas Nacionales", key="adm_btn_proc_an"):
+                res_an_m = sync_national_areas_cuenca_neuquina(file_bytes=up_an.getvalue())
+                if res_an_m.get("ok"):
+                    st.success(f"✅ Cargadas **{res_an_m['count']} áreas**: {res_an_m.get('by_provincia', {})}.")
+                    st.cache_data.clear()
+                    st.rerun()
+                else:
+                    st.error(res_an_m.get("error", "Error procesando ZIP."))
 
         with st.expander("📤 Respaldo manual: Subir CSV o ZIP-SHP de Nación (Res. 319/93)", expanded=True):
             st.markdown(
@@ -1547,6 +1637,17 @@ def render_admin_fleet_tab(
                     st.rerun()
                 else:
                     st.error(res_man.get("error", "Error al procesar el archivo."))
+
+        if actualizar_datos_fn or restaurar_backup_fn:
+            st.markdown("---")
+            st.markdown("#### 🗺️ Cartografía Provincial Neuquén (Backup y Restauración)")
+            ccart1, ccart2 = st.columns(2)
+            with ccart1:
+                if actualizar_datos_fn and st.button("🔄 Actualizar Shapefile Neuquén", use_container_width=True, key="adm_btn_upd_shp"):
+                    actualizar_datos_fn()
+            with ccart2:
+                if restaurar_backup_fn and st.button("↩️ Restaurar Backup Anterior", use_container_width=True, key="adm_btn_rbk_shp"):
+                    restaurar_backup_fn()
 
         st.markdown("---")
         st.markdown("#### 🛰️ Futura Integración: Sullair Go")
