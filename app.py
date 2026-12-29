@@ -1688,14 +1688,15 @@ with st.sidebar:
                         st.caption("⚠️ Sin datos disponibles de dbSmartFleet en este momento.")
 
                 dbsf_only_cuenca = st.checkbox(
-                    "Solo Cuenca Neuquina / Suc. Neuquén",
+                    "Solo Cuenca Neuquina",
                     value=True,
                     key="chk_dbsf_only_cuenca",
+                    help="Filtra estrictamente por coordenadas reales dentro de la Cuenca Neuquina (-40.5 a -36.0 / -71.0 a -67.0).",
                 )
                 dbsf_commercial_mode = st.radio(
                     "Estado comercial:",
                     options=["Solo Alquilados (ALQ / Facturando)", "Todos"],
-                    index=1,
+                    index=0,
                     key="rad_dbsf_commercial",
                 )
 
@@ -2443,7 +2444,7 @@ _folium_kwargs = {
     "width": None,
     "use_container_width": True,
     "height": 630,
-    "returned_objects": ["last_active_drawing", "last_clicked", "last_object_clicked"],
+    "returned_objects": ["last_object_clicked"],
 }
 if st.session_state.get("_skip_viewport_sync", False):
     _folium_kwargs["center"] = st.session_state.map_center
