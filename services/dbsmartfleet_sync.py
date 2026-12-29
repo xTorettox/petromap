@@ -20,6 +20,7 @@ from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Tuple
 
 import folium
+from folium.plugins import MarkerCluster
 import requests
 import streamlit as st
 from shapely.geometry import Point
@@ -44,6 +45,17 @@ _ARG_LAT_MIN, _ARG_LAT_MAX = -56.0, -21.0
 _ARG_LON_MIN, _ARG_LON_MAX = -74.0, -53.0
 _CUENCA_LAT_MIN, _CUENCA_LAT_MAX = -40.5, -36.0
 _CUENCA_LON_MIN, _CUENCA_LON_MAX = -71.0, -67.0
+
+
+def esc(val: Any) -> str:
+    """Escapa texto para inyección segura en HTML/JS de Folium (sin saltos ni backticks)."""
+    return (
+        html.escape(str(val if val is not None else ""), quote=True)
+        .replace("\r", " ")
+        .replace("\n", " ")
+        .replace("`", "'")
+        .strip()
+    )
 
 
 def _now_iso() -> str:
@@ -188,8 +200,6 @@ def _normalize_vehicle(raw: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     dist_ane = round(haversine_km(lat, lon, DEFAULT_ANELO_COORDS[0], DEFAULT_ANELO_COORDS[1]), 1)
 
     in_cuenca_bbox = _CUENCA_LAT_MIN <= lat <= _CUENCA_LAT_MAX and _CUENCA_LON_MIN <= lon <= _CUENCA_LON_MAX
-    branch_low = branch_desc.lower()
-    in_cuenca_branch = ("neuqu" in branch_low) or ("añelo" in branch_low) or ("anelo" in branch_low)
 
     return {
         "id": str(raw.get("id") or local_id or ""),
@@ -224,7 +234,7 @@ def _normalize_vehicle(raw: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         "yacimiento_detectado": "",
         "operadora_detectada": "",
         "provincia_detectada": "",
-        "in_cuenca_neuquina": bool(in_cuenca_bbox or in_cuenca_branch),
+        "in_cuenca_neuquina": bool(in_cuenca_bbox),
     }
 
 
@@ -440,8 +450,11 @@ def filter_dbsmartfleet_vehicles(
             if q_id not in str(v.get("local_id") or "").lower() and q_id not in str(v.get("serial_number") or "").lower():
                 continue
         else:
-            if only_cuenca and not v.get("in_cuenca_neuquina"):
-                continue
+            if only_cuenca:
+                lat_v = float(v.get("lat") or 0.0)
+                lon_v = float(v.get("lon") or 0.0)
+                if not (_CUENCA_LAT_MIN <= lat_v <= _CUENCA_LAT_MAX and _CUENCA_LON_MIN <= lon_v <= _CUENCA_LON_MAX):
+                    continue
 
         if commercial_mode.startswith("Solo Alquilados") and not v.get("is_rented"):
             continue
@@ -491,117 +504,116 @@ def _dbsf_pin_color(v: Dict[str, Any]) -> str:
 
 
 def _build_dbsf_pin_icon(local_id: str, color_hex: str, engine_on: bool) -> folium.DivIcon:
-    safe_id = html.escape(local_id[:12])
+    safe_id = esc(str(local_id or "S/D")[:12])
     eng_dot = (
         '<span style="position:absolute;top:-3px;right:-3px;width:9px;height:9px;'
         'border-radius:50%;background:#22C55E;border:1.5px solid #fff;"></span>'
         if engine_on
         else ""
     )
-    pin_html = f"""
-    <div style="display:flex;flex-direction:column;align-items:center;transform:translate(-50%,-100%);pointer-events:auto;">
-      <div style="position:relative;width:28px;height:28px;border-radius:50% 50% 50% 0;transform:rotate(-45deg);
-                  background:{color_hex};border:2px solid #ffffff;box-shadow:0 3px 8px rgba(0,0,0,0.35);
-                  display:flex;align-items:center;justify-content:center;">
-        <svg viewBox="0 0 24 24" style="width:14px;height:14px;transform:rotate(45deg);fill:#ffffff;">
-          <path d="M18 18.5a1.5 1.5 0 1 1-3 0 1.5 1.5 0 0 1 3 0zm-9 0a1.5 1.5 0 1 1-3 0 1.5 1.5 0 0 1 3 0zM20 8h-3V4H3c-1.1 0-2 .9-2 2v11h2a3 3 0 0 0 6 0h6a3 3 0 0 0 6 0h2v-5l-3-4zm-.5 1.5 1.96 2.5H17V9.5h2.5z"/>
-        </svg>
-        {eng_dot}
-      </div>
-      <div style="margin-top:2px;background:rgba(15,23,42,0.88);color:#ffffff;font-size:10px;font-weight:700;
-                  padding:1px 5px;border-radius:4px;white-space:nowrap;border:1px solid {color_hex};
-                  font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;">{safe_id}</div>
-    </div>
-    """
+    pin_html = (
+        f'<div style="display:flex;flex-direction:column;align-items:center;transform:translate(-50%,-100%);pointer-events:auto;">'
+        f'<div style="position:relative;width:26px;height:26px;border-radius:50% 50% 50% 0;transform:rotate(-45deg);'
+        f'background:{color_hex};border:2px solid #fff;box-shadow:0 2px 6px rgba(0,0,0,0.35);'
+        f'display:flex;align-items:center;justify-content:center;">'
+        f'<span style="transform:rotate(45deg);color:#fff;font-size:11px;font-weight:800;">S</span>'
+        f'{eng_dot}</div>'
+        f'<div style="margin-top:2px;background:rgba(15,23,42,0.88);color:#fff;font-size:10px;font-weight:700;'
+        f'padding:1px 5px;border-radius:4px;white-space:nowrap;border:1px solid {color_hex};">{safe_id}</div>'
+        f'</div>'
+    )
     return folium.DivIcon(html=pin_html, icon_size=(1, 1), icon_anchor=(0, 0))
 
 
-def _build_dbsf_tooltip_html(v: Dict[str, Any], include_directions: bool = False) -> str:
-    lid = html.escape(str(v.get("local_id") or "S/D"))
-    brand_mod = html.escape(f"{v.get('brand_description', '')} {v.get('model_name', '')}".strip() or "Equipo Sullair")
-    code = html.escape(str(v.get("equipment_status_code") or ("ALQ" if v.get("is_rented") else "DISP")))
+def _build_dbsf_short_tooltip(v: Dict[str, Any]) -> str:
+    lid = esc(v.get("local_id") or "S/D")
+    brand_mod = esc(f"{v.get('brand_description', '')} {v.get('model_name', '')}".strip() or v.get("model_description") or "Equipo Sullair")
+    cli = esc(v.get("client_description") or "Sin cliente")
+    return f"{lid} · {brand_mod} · {cli}"
+
+
+def _build_dbsf_popup_html(v: Dict[str, Any]) -> str:
+    lid = esc(v.get("local_id") or "S/D")
+    brand_mod = esc(f"{v.get('brand_description', '')} {v.get('model_name', '')}".strip() or "Equipo Sullair")
+    mod_desc = esc(v.get("model_description") or "")
+    code = esc(v.get("equipment_status_code") or ("ALQ" if v.get("is_rented") else "DISP"))
     eng_txt = "Motor ON" if v.get("engine_on") else "Motor OFF"
     eng_bg = "#DCFCE7;color:#166534" if v.get("engine_on") else "#F1F5F9;color:#475569"
     code_bg = "#DCFCE7;color:#006837" if v.get("is_rented") else "#E2E8F0;color:#334155"
 
-    cli = html.escape(str(v.get("client_description") or "Sin cliente asignado"))
-    ct = html.escape(str(v.get("contract_type_description") or "-"))
+    cli = esc(v.get("client_description") or "Sin cliente asignado")
+    ct = esc(v.get("contract_type_description") or "-")
+    branch = esc(v.get("branch_description") or "-")
 
-    yac = html.escape(str(v.get("yacimiento_detectado") or ""))
-    op = html.escape(str(v.get("operadora_detectada") or ""))
-    zona = html.escape(str(v.get("zone_description") or v.get("branch_description") or "-"))
-    loc_line = ""
+    yac = esc(v.get("yacimiento_detectado") or "")
+    op = esc(v.get("operadora_detectada") or "")
+    zona = esc(v.get("zone_description") or branch)
     if yac or op:
         loc_line = f"<div><b>Ubicación:</b> {yac or '-'} | {op or '-'} · <b>Zona:</b> {zona}</div>"
     else:
-        loc_line = f"<div><b>Zona / Sucursal:</b> {zona}</div>"
+        loc_line = f"<div><b>Zona / Sucursal:</b> {zona} ({branch})</div>"
 
     hrs = v.get("cumulative_operational_hours")
-    hrs_str = f"{hrs:,.1f} hs".replace(",", ".") if hrs is not None else "S/D"
-    loc_date = html.escape(str(v.get("location_date") or "-"))
-    next_srv = html.escape(str(v.get("next_service") or "-"))
+    hrs_str = esc(f"{hrs:,.1f} hs".replace(",", ".")) if hrs is not None else "S/D"
+    loc_date = esc(v.get("location_date") or "-")
+    next_srv = esc(v.get("next_service") or "-")
     days_srv = v.get("days_to_service")
-    srv_extra = f" ({days_srv} d)" if days_srv is not None else ""
+    srv_extra = esc(f" ({days_srv} d)") if days_srv is not None else ""
 
     lat = float(v["lat"])
     lon = float(v["lon"])
-    gms = html.escape(str(v.get("coordenadas_gms") or decimal_to_gms(lat, lon)))
-    d_nqn = v.get("dist_neuquen_km", "-")
-    d_ane = v.get("dist_anelo_km", "-")
+    gms = esc(v.get("coordenadas_gms") or decimal_to_gms(lat, lon))
+    d_nqn = esc(v.get("dist_neuquen_km", "-"))
+    d_ane = esc(v.get("dist_anelo_km", "-"))
 
-    dir_block = ""
-    if include_directions:
-        u_nqn = build_gmaps_directions_url(DEFAULT_NQN_COORDS[0], DEFAULT_NQN_COORDS[1], lat, lon)
-        u_ane = build_gmaps_directions_url(DEFAULT_ANELO_COORDS[0], DEFAULT_ANELO_COORDS[1], lat, lon)
-        dir_block = (
-            '<div style="margin-top:6px;display:flex;gap:6px;flex-wrap:wrap;">'
-            f'<a href="{u_nqn}" target="_blank" rel="noopener" style="background:#006837;color:#fff;padding:3px 8px;border-radius:6px;text-decoration:none;font-weight:700;font-size:11px;">Ruta Base NQN ↗</a>'
-            f'<a href="{u_ane}" target="_blank" rel="noopener" style="background:#0284C7;color:#fff;padding:3px 8px;border-radius:6px;text-decoration:none;font-weight:700;font-size:11px;">Ruta Base Añelo ↗</a>'
-            "</div>"
-        )
+    u_nqn = build_gmaps_directions_url(DEFAULT_NQN_COORDS[0], DEFAULT_NQN_COORDS[1], lat, lon)
+    u_ane = build_gmaps_directions_url(DEFAULT_ANELO_COORDS[0], DEFAULT_ANELO_COORDS[1], lat, lon)
+    mod_sub = f'<div style="font-size:11px;color:#475569;margin-bottom:4px;">{mod_desc}</div>' if mod_desc else ""
 
-    return f"""
-    <div style="font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;font-size:12px;line-height:1.42;color:#0F172A;min-width:255px;max-width:320px;">
-      <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;border-bottom:1.5px solid #007A33;padding-bottom:4px;margin-bottom:5px;">
-        <span style="font-weight:800;font-size:12.8px;color:#064E3B;">{lid} — {brand_mod}</span>
-      </div>
-      <div style="display:flex;gap:5px;margin-bottom:5px;flex-wrap:wrap;">
-        <span style="padding:1px 7px;border-radius:999px;font-weight:700;font-size:10.5px;background:{code_bg};">{code}</span>
-        <span style="padding:1px 7px;border-radius:999px;font-weight:700;font-size:10.5px;background:{eng_bg};">{eng_txt}</span>
-      </div>
-      <div><b>Cliente:</b> {cli} · <b>Contrato:</b> {ct}</div>
-      {loc_line}
-      <div style="margin-top:4px;padding:4px 6px;background:#F8FAFC;border:1px solid #E2E8F0;border-radius:6px;">
-        <b>Horómetro:</b> {hrs_str} · <b>Último GPS:</b> {loc_date}<br/>
-        <b>Próx. service:</b> {next_srv}{html.escape(srv_extra)}
-      </div>
-      <div style="margin-top:4px;font-family:monospace;font-size:11px;color:#334155;">
-        {lat:.5f}, {lon:.5f} · {gms}
-      </div>
-      <div style="margin-top:3px;font-size:11.5px;">
-        <b>Dist. Base Neuquén:</b> {d_nqn} km | <b>Base Añelo:</b> {d_ane} km
-      </div>
-      {dir_block}
-    </div>
-    """
+    return (
+        f'<div style="font-family:-apple-system,BlinkMacSystemFont,Segoe UI,Roboto,sans-serif;font-size:12px;line-height:1.4;color:#0F172A;min-width:245px;max-width:315px;">'
+        f'<div style="border-bottom:1.5px solid #007A33;padding-bottom:4px;margin-bottom:4px;font-weight:800;font-size:12.6px;color:#064E3B;">{lid} — {brand_mod}</div>'
+        f'{mod_sub}'
+        f'<div style="display:flex;gap:5px;margin-bottom:5px;flex-wrap:wrap;">'
+        f'<span style="padding:1px 7px;border-radius:999px;font-weight:700;font-size:10.5px;background:{code_bg};">{code}</span>'
+        f'<span style="padding:1px 7px;border-radius:999px;font-weight:700;font-size:10.5px;background:{eng_bg};">{eng_txt}</span>'
+        f'</div>'
+        f'<div><b>Cliente:</b> {cli} · <b>Contrato:</b> {ct}</div>'
+        f'{loc_line}'
+        f'<div style="margin-top:4px;padding:4px 6px;background:#F8FAFC;border:1px solid #E2E8F0;border-radius:6px;">'
+        f'<b>Horómetro:</b> {hrs_str} · <b>Último GPS:</b> {loc_date}<br/>'
+        f'<b>Próx. service:</b> {next_srv}{srv_extra}'
+        f'</div>'
+        f'<div style="margin-top:4px;font-family:monospace;font-size:11px;color:#334155;">{lat:.5f}, {lon:.5f} · {gms}</div>'
+        f'<div style="margin-top:3px;font-size:11.5px;"><b>Dist. Base Neuquén:</b> {d_nqn} km | <b>Base Añelo:</b> {d_ane} km</div>'
+        f'<div style="margin-top:6px;display:flex;gap:6px;flex-wrap:wrap;">'
+        f'<a href="{u_nqn}" target="_blank" rel="noopener" style="background:#006837;color:#fff;padding:3px 8px;border-radius:6px;text-decoration:none;font-weight:700;font-size:11px;">Ruta Base NQN ↗</a>'
+        f'<a href="{u_ane}" target="_blank" rel="noopener" style="background:#0284C7;color:#fff;padding:3px 8px;border-radius:6px;text-decoration:none;font-weight:700;font-size:11px;">Ruta Base Añelo ↗</a>'
+        f'</div></div>'
+    )
 
 
 def add_dbsmartfleet_layer_to_map(
     mapa: folium.Map,
     vehicles: List[Dict[str, Any]],
-    layer_name: str = "🚛 Flota Sullair en Vivo (dbSmartFleet)",
+    layer_name: str = "🚛 Flota Sullair (dbSmartFleet)",
     show: bool = True,
 ) -> None:
     if not vehicles:
         return
-    fg = folium.FeatureGroup(name=layer_name, show=show)
+    cluster = MarkerCluster(
+        name=layer_name,
+        show=show,
+        disableClusteringAtZoom=12,
+        options={"maxClusterRadius": 45},
+    )
     for v in vehicles:
         color_hex = _dbsf_pin_color(v)
         icon = _build_dbsf_pin_icon(str(v.get("local_id") or "S/D"), color_hex, bool(v.get("engine_on")))
         folium.Marker(
             location=[float(v["lat"]), float(v["lon"])],
             icon=icon,
-            tooltip=folium.Tooltip(_build_dbsf_tooltip_html(v, include_directions=False), sticky=True),
-            popup=folium.Popup(_build_dbsf_tooltip_html(v, include_directions=True), max_width=340),
-        ).add_to(fg)
-    fg.add_to(mapa)
+            tooltip=folium.Tooltip(_build_dbsf_short_tooltip(v), sticky=False),
+            popup=folium.Popup(_build_dbsf_popup_html(v), max_width=340, lazy=True),
+        ).add_to(cluster)
+    cluster.add_to(mapa)
