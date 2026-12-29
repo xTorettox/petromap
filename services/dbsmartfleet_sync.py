@@ -26,10 +26,10 @@ from shapely.geometry import Point
 
 from .fleet_store import load_sync_meta, save_sync_meta
 from .geo_helpers import (
-    BASE_ANELO_DEFAULT,
-    BASE_NEUQUEN_DEFAULT,
+    DEFAULT_ANELO_COORDS,
+    DEFAULT_NQN_COORDS,
+    build_gmaps_directions_url,
     decimal_to_gms,
-    google_maps_directions_url,
     haversine_km,
 )
 
@@ -184,8 +184,8 @@ def _normalize_vehicle(raw: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     zone_desc = str(raw.get("zone_description") or "").strip()
     hours_val = _to_float(raw.get("cumulative_operational_hours"))
 
-    dist_nqn = round(haversine_km(lat, lon, BASE_NEUQUEN_DEFAULT["lat"], BASE_NEUQUEN_DEFAULT["lon"]), 1)
-    dist_ane = round(haversine_km(lat, lon, BASE_ANELO_DEFAULT["lat"], BASE_ANELO_DEFAULT["lon"]), 1)
+    dist_nqn = round(haversine_km(lat, lon, DEFAULT_NQN_COORDS[0], DEFAULT_NQN_COORDS[1]), 1)
+    dist_ane = round(haversine_km(lat, lon, DEFAULT_ANELO_COORDS[0], DEFAULT_ANELO_COORDS[1]), 1)
 
     in_cuenca_bbox = _CUENCA_LAT_MIN <= lat <= _CUENCA_LAT_MAX and _CUENCA_LON_MIN <= lon <= _CUENCA_LON_MAX
     branch_low = branch_desc.lower()
@@ -551,8 +551,8 @@ def _build_dbsf_tooltip_html(v: Dict[str, Any], include_directions: bool = False
 
     dir_block = ""
     if include_directions:
-        u_nqn = google_maps_directions_url(BASE_NEUQUEN_DEFAULT["lat"], BASE_NEUQUEN_DEFAULT["lon"], lat, lon)
-        u_ane = google_maps_directions_url(BASE_ANELO_DEFAULT["lat"], BASE_ANELO_DEFAULT["lon"], lat, lon)
+        u_nqn = build_gmaps_directions_url(DEFAULT_NQN_COORDS[0], DEFAULT_NQN_COORDS[1], lat, lon)
+        u_ane = build_gmaps_directions_url(DEFAULT_ANELO_COORDS[0], DEFAULT_ANELO_COORDS[1], lat, lon)
         dir_block = (
             '<div style="margin-top:6px;display:flex;gap:6px;flex-wrap:wrap;">'
             f'<a href="{u_nqn}" target="_blank" rel="noopener" style="background:#006837;color:#fff;padding:3px 8px;border-radius:6px;text-decoration:none;font-weight:700;font-size:11px;">Ruta Base NQN ↗</a>'
