@@ -51,6 +51,13 @@ CKAN_SEARCH_URLS = [
     ("https://datos.energia.gob.ar/api/3/action/package_search", "instalaciones 319"),
 ]
 
+# URL directa verificada del recurso CSV oficial Res. 319/93 (fallback si package_search falla)
+NACION_RES319_DIRECT_CSV_URL = (
+    "https://datos.energia.gob.ar/dataset/d57bcebd-252d-4e95-9f4c-c0a2dbf0fe0e/"
+    "resource/83448929-d691-43b9-8cdc-0746490bdee2/download/"
+    "instalaciones_hidrocarburos_instalaciones_res319_93_p_caracteristicos.csv"
+)
+
 # Capas oficiales verificadas en GetCapabilities de GeoServer Neuquén (WMS livianas, apagadas por defecto)
 WMS_NEUQUEN_LAYERS: List[Dict[str, str]] = [
     {"key": "wms_ductos", "label": "Ductos Principales", "layer": "Hidrocarburos:Ductos"},
@@ -307,7 +314,7 @@ def fetch_ckan_nacion(timeout: int = 30) -> Tuple[List[Dict[str, Any]], Dict[str
 
     for api_url, query in CKAN_SEARCH_URLS:
         try:
-            r = requests.get(api_url, params={"q": query, "rows": 5}, headers=headers, timeout=15)
+            r = requests.get(api_url, params={"q": query, "rows": 5}, headers=headers, timeout=22)
             r.raise_for_status()
             pkgs = (r.json().get("result") or {}).get("results") or []
             for p in pkgs:
@@ -328,10 +335,23 @@ def fetch_ckan_nacion(timeout: int = 30) -> Tuple[List[Dict[str, Any]], Dict[str
             last_err = str(exc)
 
     if not csv_url:
-        return [], {"ok": False, "fetched": 0, "error": f"No se ubicó recurso CSV en CKAN ({last_err or 'sin resultados'})."}
+        # Fallback a URL directa oficial verificada
+        csv_url = NACION_RES319_DIRECT_CSV_URL
+        pkg_title = "Instalaciones Res. 319/1993 (URL directa)"
 
-    resp = requests.get(csv_url, headers=headers, timeout=timeout)
-    resp.raise_for_status()
+    try:
+        resp = requests.get(csv_url, headers=headers, timeout=timeout)
+        resp.raise_for_status()
+    except Exception as exc:
+        return [], {
+            "ok": False,
+            "fetched": 0,
+            "error": (
+                f"El servidor de Energía Nación no respondió desde Streamlit Cloud ({exc}). "
+                f"Usá el botón de descarga directa y carga manual CSV debajo (funciona desde IP Argentina)."
+            ),
+        }
+
     csv_text = resp.content.decode("utf-8-sig", errors="replace")
     items = _parse_nacion_csv_text(csv_text, source_tag="ckan_nacion")
     return items, {

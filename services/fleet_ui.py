@@ -45,6 +45,7 @@ from .geo_helpers import (
     resolve_area_operadora,
 )
 from .gis_facilities_sync import (
+    NACION_RES319_DIRECT_CSV_URL,
     WMS_NEUQUEN_LAYERS,
     WMS_NEUQUEN_URL,
     import_nacion_facilities_from_file,
@@ -1498,7 +1499,7 @@ def render_admin_fleet_tab(
             )
             srcs = gis_meta.get("sources") or {}
             for s_key, s_info in srcs.items():
-                lbl_s = "Neuquén (GeoServer WFS)" if s_key == "wfs_neuquen" else "Nación (WFS Res. 319/93)"
+                lbl_s = "Neuquén (GeoServer WFS)" if s_key == "wfs_neuquen" else "Nación (CKAN Res. 319/93)"
                 if s_info.get("ok"):
                     st.caption(f"✅ {lbl_s}: {s_info.get('fetched', 0)} instalaciones leídas")
                 else:
@@ -1532,8 +1533,11 @@ def render_admin_fleet_tab(
                 )
                 st.rerun()
 
-        with st.expander("📤 Respaldo manual: Subir CSV o ZIP-SHP de Nación (Res. 319/93)", expanded=False):
-            st.caption("Si el portal de datos nacional no responde, podés subir acá el archivo descargado manualmente.")
+        with st.expander("📤 Respaldo manual: Subir CSV o ZIP-SHP de Nación (Res. 319/93)", expanded=True):
+            st.markdown(
+                f"Si el servidor de Energía Nación bloquea la IP de Streamlit Cloud, descargá el CSV oficial desde tu navegador "
+                f"([⬇️ Descargar CSV oficial Res. 319/93]({NACION_RES319_DIRECT_CSV_URL})) y subilo acá abajo:"
+            )
             nac_file = st.file_uploader("Archivo CSV o ZIP (Shapefile) de Nación:", type=["csv", "zip"], key="adm_nac_manual_file")
             if nac_file is not None and st.button("Importar archivo de Nación (con deduplicación)", key="adm_btn_imp_nac_file"):
                 with st.spinner("Procesando archivo de Nación..."):
