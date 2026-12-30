@@ -5,6 +5,7 @@ Tooltips Enriquecidos con Rutas Google Maps y Alertas de Permanencia.
 
 from __future__ import annotations
 
+import base64
 import html
 import math
 import re
@@ -84,6 +85,18 @@ EQUIPMENT_FAMILIES: Dict[str, Dict[str, Any]] = {
             '<circle cx="8.5" cy="18.4" r="1.3" fill="white"/><circle cx="16.8" cy="18.4" r="1.3" fill="white"/>'
         ),
     },
+    "Set de MPD": {
+        "color": "#C2410C",
+        "short": "MPD",
+        "alert_days": 60,
+        "svg_path": (
+            '<rect x="12.5" y="6.5" width="7" height="4.8" rx="0.8" fill="none" stroke="white" stroke-width="1.3"/>'
+            '<path d="M16 6.5 V4.5 M14.6 5.2 C14.6 4.4 15.2 4 16 4 C16.8 4 17.4 4.4 17.4 5.2" stroke="white" stroke-width="1.1" fill="none" stroke-linecap="round"/>'
+            '<path d="M4.5 17.5 H13.5 M5.5 17.5 V12.5 H12.5 V17.5 M7 12.5 V10.5 M11 12.5 V10.5" stroke="white" stroke-width="1.3" fill="none" stroke-linecap="round" stroke-linejoin="round"/>'
+            '<circle cx="9" cy="9.5" r="1.5" fill="none" stroke="white" stroke-width="1.1"/>'
+            '<path d="M16.5 13 V18 M15 14.5 H18 M15 16.5 H18 M13.5 15.5 H15" stroke="white" stroke-width="1.3" fill="none" stroke-linecap="round"/>'
+        ),
+    },
     "Equipo Sullair": {
         "color": "#059669",
         "short": "SUL",
@@ -140,6 +153,7 @@ MOBILE_FAMILY_NAMES: List[str] = [
     "Coiled Tubing",
     "Wireline",
     "Workover",
+    "Set de MPD",
     "Equipo Sullair",
 ]
 
@@ -374,9 +388,10 @@ def build_svg_pin_icon(
     is_future: bool = False,
     estado: str = "activo",
     label_badge: str = "",
-) -> folium.DivIcon:
+) -> folium.CustomIcon:
     """
-    Construye un DivIcon vectorial SVG inspirado en la lámina oficial de PetroMaps.
+    Construye un CustomIcon vectorial SVG embebido en base64 (100% compatible con todas
+    las versiones de Folium, streamlit-folium, MarkerCluster y exportación HTML offline).
     - Actual: pin sólido con color e ícono de la familia.
     - Futuro (NEW): borde dorado punteado + etiqueta NEW.
     - En Base / Inactivo: borde gris y menor opacidad.
@@ -385,41 +400,63 @@ def build_svg_pin_icon(
     color = fam_meta["color"]
     svg_inner = fam_meta["svg_path"]
 
-    opacity = "0.62" if estado in ("inactivo", "en_base") and not is_future else "1.0"
-    stroke_col = "#F59E0B" if is_future else ("#94A3B8" if estado == "inactivo" else "#FFFFFF")
+    opacity = "0.68" if estado in ("inactivo", "en_base") and not is_future else "1.0"
+    stroke_col = "#F59E0B" if is_future else ("#94A3B8" if estado in ("inactivo", "en_base") else "#FFFFFF")
     stroke_dash = 'stroke-dasharray="3 2"' if is_future else ""
     stroke_w = "2.4" if is_future else "1.8"
 
-    badge_html = ""
     if is_future:
-        badge_html = (
-            '<div style="position:absolute;top:-7px;right:-10px;background:#F59E0B;color:#111827;'
-            'font-size:8px;font-weight:900;padding:1px 4px;border-radius:4px;border:1px solid #FFF;'
-            'box-shadow:0 1px 3px rgba(0,0,0,0.35);letter-spacing:0.03em;">NEW</div>'
+        svg_w, svg_h = 52, 46
+        anchor_x, anchor_y = 20, 44
+        svg_str = (
+            f'<svg xmlns="http://www.w3.org/2000/svg" width="{svg_w}" height="{svg_h}" viewBox="0 0 {svg_w} {svg_h}">'
+            f'<g opacity="{opacity}" transform="translate(3, 4)">'
+            f'<path d="M17 1 C8.2 1 1.5 7.7 1.5 16.2 C1.5 27.3 17 40.5 17 40.5 C17 40.5 32.5 27.3 32.5 16.2 C32.5 7.7 25.8 1 17 1 Z" '
+            f'fill="{color}" stroke="{stroke_col}" stroke-width="{stroke_w}" {stroke_dash}/>'
+            f'<g transform="translate(5, 4.5)">{svg_inner}</g>'
+            f'</g>'
+            f'<rect x="24" y="1" width="27" height="13" rx="4" fill="#F59E0B" stroke="#FFFFFF" stroke-width="1"/>'
+            f'<text x="37.5" y="10.5" text-anchor="middle" font-family="Arial,sans-serif" font-size="8.5" font-weight="900" fill="#111827">NEW</text>'
+            f'</svg>'
         )
     elif label_badge:
-        safe_lbl = html.escape(label_badge[:12])
-        badge_html = (
-            f'<div style="position:absolute;bottom:-13px;left:50%;transform:translateX(-50%);'
-            f'background:rgba(15,23,42,0.86);color:#F8FAFC;font-size:9px;font-weight:700;'
-            f'padding:1px 5px;border-radius:4px;white-space:nowrap;border:1px solid rgba(255,255,255,0.25);">'
-            f'{safe_lbl}</div>'
+        safe_lbl = html.escape(str(label_badge).strip()[:13])
+        pill_w = max(44, min(94, len(safe_lbl) * 6 + 12))
+        svg_w = max(44, pill_w + 6)
+        svg_h = 58
+        cx = svg_w / 2.0
+        pin_x = cx - 17.0
+        pill_x = cx - (pill_w / 2.0)
+        anchor_x, anchor_y = int(round(cx)), 42
+        svg_str = (
+            f'<svg xmlns="http://www.w3.org/2000/svg" width="{svg_w}" height="{svg_h}" viewBox="0 0 {svg_w} {svg_h}">'
+            f'<g opacity="{opacity}" transform="translate({pin_x:.1f}, 1)">'
+            f'<path d="M17 1 C8.2 1 1.5 7.7 1.5 16.2 C1.5 27.3 17 40.5 17 40.5 C17 40.5 32.5 27.3 32.5 16.2 C32.5 7.7 25.8 1 17 1 Z" '
+            f'fill="{color}" stroke="{stroke_col}" stroke-width="{stroke_w}" {stroke_dash}/>'
+            f'<g transform="translate(5, 4.5)">{svg_inner}</g>'
+            f'</g>'
+            f'<rect x="{pill_x:.1f}" y="43" width="{pill_w}" height="14" rx="4" fill="#0F172A" fill-opacity="0.9" stroke="#FFFFFF" stroke-opacity="0.35" stroke-width="0.9"/>'
+            f'<text x="{cx:.1f}" y="53" text-anchor="middle" font-family="Arial,sans-serif" font-size="9" font-weight="700" fill="#F8FAFC">{safe_lbl}</text>'
+            f'</svg>'
+        )
+    else:
+        svg_w, svg_h = 36, 44
+        anchor_x, anchor_y = 18, 42
+        svg_str = (
+            f'<svg xmlns="http://www.w3.org/2000/svg" width="{svg_w}" height="{svg_h}" viewBox="0 0 {svg_w} {svg_h}">'
+            f'<g opacity="{opacity}" transform="translate(1, 1)">'
+            f'<path d="M17 1 C8.2 1 1.5 7.7 1.5 16.2 C1.5 27.3 17 40.5 17 40.5 C17 40.5 32.5 27.3 32.5 16.2 C32.5 7.7 25.8 1 17 1 Z" '
+            f'fill="{color}" stroke="{stroke_col}" stroke-width="{stroke_w}" {stroke_dash}/>'
+            f'<g transform="translate(5, 4.5)">{svg_inner}</g>'
+            f'</g>'
+            f'</svg>'
         )
 
-    pin_html = f"""
-    <div style="position:relative;width:34px;height:42px;opacity:{opacity};filter:drop-shadow(0 3px 5px rgba(0,0,0,0.38));">
-        <svg viewBox="0 0 34 42" width="34" height="42" xmlns="http://www.w3.org/2000/svg">
-            <path d="M17 1 C8.2 1 1.5 7.7 1.5 16.2 C1.5 27.3 17 40.5 17 40.5 C17 40.5 32.5 27.3 32.5 16.2 C32.5 7.7 25.8 1 17 1 Z"
-                  fill="{color}" stroke="{stroke_col}" stroke-width="{stroke_w}" {stroke_dash}/>
-            <g transform="translate(5, 4.5)">{svg_inner}</g>
-        </svg>
-        {badge_html}
-    </div>
-    """
-    return folium.DivIcon(
-        html=pin_html,
-        icon_size=(34, 42),
-        icon_anchor=(17, 41),
+    b64_svg = base64.b64encode(svg_str.encode("utf-8")).decode("ascii")
+    return folium.CustomIcon(
+        icon_image=f"data:image/svg+xml;base64,{b64_svg}",
+        icon_size=(svg_w, svg_h),
+        icon_anchor=(anchor_x, anchor_y),
         popup_anchor=(0, -38),
     )
 
@@ -487,6 +524,17 @@ def build_author_avatar_html(autor: str, avatar_url: str = "", avatar_color: str
     return fallback_span.format(disp="inline-flex")
 
 
+def _format_short_date_ar(date_str: str) -> str:
+    s = str(date_str or "").strip()
+    if not s:
+        return ""
+    try:
+        dt = datetime.fromisoformat(s[:10])
+        return dt.strftime("%d/%m/%Y")
+    except Exception:
+        return s
+
+
 def build_pin_tooltip_html(
     title: str,
     empresa: str,
@@ -505,6 +553,7 @@ def build_pin_tooltip_html(
     autor_avatar: str = "",
     autor_color: str = "",
     subtipo_display: str = "",
+    next_start_date: str = "",
 ) -> str:
     """Tooltip compacto (hover) que incluye yacimiento, operadora, subtipo real, decimal+GMS y distancias NQN/Añelo."""
     nqn, anelo = get_base_coords_from_list(sullair_bases)
@@ -527,6 +576,10 @@ def build_pin_tooltip_html(
     if yacimiento or operadora:
         lines.append(
             f'  <div><b>Yacimiento:</b> {html.escape(yacimiento or "Sin datos")} | <b>Operadora:</b> {html.escape(operadora or "Sin datos")}</div>'
+        )
+    if next_start_date:
+        lines.append(
+            f'  <div style="margin-top:2px;color:#B45309;font-weight:700;">📅 Inicio estimado: {html.escape(_format_short_date_ar(next_start_date))}</div>'
         )
     if extras:
         ex_rows = []
@@ -594,6 +647,7 @@ def build_pin_popup_html(
     autor_avatar: str = "",
     autor_color: str = "",
     subtipo_display: str = "",
+    next_start_date: str = "",
 ) -> str:
     """Popup completo (clic) con distancias Haversine, decimal+GMS, enlaces 'Cómo llegar' y botón de copiar link."""
     nqn, anelo = get_base_coords_from_list(sullair_bases)
@@ -628,8 +682,13 @@ def build_pin_popup_html(
             )
 
     detalles_html = ""
+    if next_start_date:
+        detalles_html += (
+            f'<div style="margin-top:5px;padding:4px 7px;background:#FEF3C7;border:1px solid #F59E0B;border-radius:6px;font-size:11.5px;color:#92400E;font-weight:700;">'
+            f'📅 Inicio estimado: {html.escape(_format_short_date_ar(next_start_date))}</div>'
+        )
     if detalles:
-        detalles_html = (
+        detalles_html += (
             f'<div style="margin-top:5px;font-size:11.5px;color:#334155;">'
             f'<b>Notas operativas:</b> {html.escape(detalles)}</div>'
         )

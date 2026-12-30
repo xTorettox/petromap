@@ -13,6 +13,7 @@ PetroMaps — Integración Flota Sullair en Vivo (dbSmartFleet)
 
 from __future__ import annotations
 
+import base64
 import html
 import json
 import os
@@ -526,26 +527,37 @@ def _dbsf_pin_color(v: Dict[str, Any]) -> str:
     return "#64748B"      # Gris: No alquilado / Base
 
 
-def _build_dbsf_pin_icon(local_id: str, color_hex: str, engine_on: bool) -> folium.DivIcon:
+def _build_dbsf_pin_icon(local_id: str, color_hex: str, engine_on: bool) -> folium.CustomIcon:
     safe_id = esc(str(local_id or "S/D")[:12])
+    pill_w = max(44, min(88, len(safe_id) * 6 + 12))
+    svg_w = max(40, pill_w + 6)
+    svg_h = 52
+    cx = svg_w / 2.0
+    pill_x = cx - (pill_w / 2.0)
     eng_dot = (
-        '<span style="position:absolute;top:-3px;right:-3px;width:9px;height:9px;'
-        'border-radius:50%;background:#22C55E;border:1.5px solid #fff;"></span>'
+        f'<circle cx="{cx + 10:.1f}" cy="7" r="4.5" fill="#22C55E" stroke="#FFFFFF" stroke-width="1.5"/>'
         if engine_on
         else ""
     )
-    pin_html = (
-        f'<div style="display:flex;flex-direction:column;align-items:center;transform:translate(-50%,-100%);pointer-events:auto;">'
-        f'<div style="position:relative;width:26px;height:26px;border-radius:50% 50% 50% 0;transform:rotate(-45deg);'
-        f'background:{color_hex};border:2px solid #fff;box-shadow:0 2px 6px rgba(0,0,0,0.35);'
-        f'display:flex;align-items:center;justify-content:center;">'
-        f'<span style="transform:rotate(45deg);color:#fff;font-size:11px;font-weight:800;">S</span>'
-        f'{eng_dot}</div>'
-        f'<div style="margin-top:2px;background:rgba(15,23,42,0.88);color:#fff;font-size:10px;font-weight:700;'
-        f'padding:1px 5px;border-radius:4px;white-space:nowrap;border:1px solid {color_hex};">{safe_id}</div>'
-        f'</div>'
+    svg_str = (
+        f'<svg xmlns="http://www.w3.org/2000/svg" width="{svg_w}" height="{svg_h}" viewBox="0 0 {svg_w} {svg_h}">'
+        f'<g transform="translate({cx - 14:.1f}, 2)">'
+        f'<path d="M14 1 C6.8 1 1 6.8 1 13.8 C1 23 14 34 14 34 C14 34 27 23 27 13.8 C27 6.8 21.2 1 14 1 Z" '
+        f'fill="{color_hex}" stroke="#FFFFFF" stroke-width="1.8"/>'
+        f'<text x="14" y="18" text-anchor="middle" font-family="Arial,sans-serif" font-size="11.5" font-weight="900" fill="#FFFFFF">S</text>'
+        f'</g>'
+        f'{eng_dot}'
+        f'<rect x="{pill_x:.1f}" y="37" width="{pill_w}" height="14" rx="4" fill="#0F172A" fill-opacity="0.92" stroke="{color_hex}" stroke-width="1"/>'
+        f'<text x="{cx:.1f}" y="47" text-anchor="middle" font-family="Arial,sans-serif" font-size="9" font-weight="700" fill="#FFFFFF">{safe_id}</text>'
+        f'</svg>'
     )
-    return folium.DivIcon(html=pin_html, icon_size=(1, 1), icon_anchor=(0, 0))
+    b64_svg = base64.b64encode(svg_str.encode("utf-8")).decode("ascii")
+    return folium.CustomIcon(
+        icon_image=f"data:image/svg+xml;base64,{b64_svg}",
+        icon_size=(svg_w, svg_h),
+        icon_anchor=(int(round(cx)), 36),
+        popup_anchor=(0, -34),
+    )
 
 
 def _build_dbsf_short_tooltip(v: Dict[str, Any]) -> str:

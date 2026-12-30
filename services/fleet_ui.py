@@ -5,7 +5,7 @@ Alertas de Permanencia y Panel de Administración.
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from typing import Any, Callable, Dict, List, Optional
 
 import folium
@@ -18,6 +18,7 @@ from .fleet_store import (
     delete_company,
     delete_equipment,
     delete_fixed_facility,
+    load_all_sullair_bases,
     load_companies,
     load_equipment,
     load_fixed_facilities,
@@ -598,6 +599,7 @@ def add_fleet_and_bases_layers_to_map(
             familia = str(eq.get("familia") or "Perforador (RIG)")
             empresa = str(eq.get("empresa") or "Sin Empresa")
             title_new = str(eq.get("next_label") or f"{eq.get('nombre', 'Equipo')} - NEW")
+            next_start = str(eq.get("next_start_date") or "").strip()
 
             tt = build_pin_tooltip_html(
                 title=title_new,
@@ -614,6 +616,7 @@ def add_fleet_and_bases_layers_to_map(
                 detalles=str(eq.get("detalles") or ""),
                 autor=str(eq.get("autor") or ""),
                 updated_at=str(eq.get("updated_at") or ""),
+                next_start_date=next_start,
             )
             pop = build_pin_popup_html(
                 title=title_new,
@@ -630,6 +633,7 @@ def add_fleet_and_bases_layers_to_map(
                 detalles=str(eq.get("detalles") or ""),
                 autor=str(eq.get("autor") or ""),
                 updated_at=str(eq.get("updated_at") or ""),
+                next_start_date=next_start,
             )
             folium.Marker(
                 location=[nlat, nlon],
@@ -640,13 +644,19 @@ def add_fleet_and_bases_layers_to_map(
 
             # Línea punteada conectando ubicación actual -> próxima locación NEW
             if eq.get("lat") is not None and eq.get("lon") is not None:
+                dtm_lbl = f"Próximo DTM: {eq.get('nombre', '')} → NEW"
+                if next_start:
+                    try:
+                        dtm_lbl += f" (est. {datetime.fromisoformat(next_start[:10]).strftime('%d/%m/%Y')})"
+                    except Exception:
+                        dtm_lbl += f" (est. {next_start})"
                 folium.PolyLine(
                     locations=[[float(eq["lat"]), float(eq["lon"])], [nlat, nlon]],
                     color="#F59E0B",
                     weight=2.2,
                     opacity=0.8,
                     dash_array="6, 6",
-                    tooltip=f"Próximo DTM: {eq.get('nombre', '')} → NEW",
+                    tooltip=dtm_lbl,
                 ).add_to(fg_new)
         fg_new.add_to(mapa)
 
@@ -1046,6 +1056,53 @@ def render_gps_capture_widget() -> None:
     )
 
 
+def _find_company_bases(
+    empresa_name: str,
+    companies: List[Dict[str, Any]],
+    fixed_facs: List[Dict[str, Any]],
+) -> List[Dict[str, Any]]:
+    """Devuelve las bases operativas/instalaciones con coordenadas asociadas a una empresa."""
+    target = normalize_company_name(empresa_name).lower()
+    if not target:
+        return []
+    bases: List[Dict[str, Any]] = []
+    seen_coords = set()
+
+    if target == "sullair argentina":
+        for sb in load_all_sullair_bases():
+            if sb.get("lat") is not None and sb.get("lon") is not None:
+                k = (round(float(sb["lat"]), 4), round(float(sb["lon"]), 4))
+                if k not in seen_coords:
+                    seen_coords.add(k)
+                    bases.append({"nombre": str(sb.get("nombre") or "Base Sullair"), "lat": float(sb["lat"]), "lon": float(sb["lon"])})
+
+    for c in companies or []:
+        if normalize_company_name(str(c.get("nombre") or "")).lower() == target:
+            if c.get("base_lat") is not None and c.get("base_lon") is not None:
+                k = (round(float(c["base_lat"]), 4), round(float(c["base_lon"]), 4))
+                if k not in seen_coords:
+                    seen_coords.add(k)
+                    b_lbl = str(c.get("base_nombre") or f"Base {c.get('nombre')}").strip()
+                    bases.append({"nombre": b_lbl, "lat": float(c["base_lat"]), "lon": float(c["base_lon"])})
+
+    for fac in fixed_facs or []:
+        if fac.get("lat") is None or fac.get("lon") is None:
+            continue
+        f_emp = normalize_company_name(str(fac.get("empresa") or "")).lower()
+        f_op = normalize_company_name(str(fac.get("operadora") or "")).lower()
+        if f_emp != target and f_op != target:
+            continue
+        f_tipo = str(fac.get("tipo") or "").lower()
+        f_nom = str(fac.get("nombre") or "").strip()
+        if any(w in f_tipo for w in ("base", "logística", "logistica", "almacén", "almacen", "gerencia")) or "base" in f_nom.lower():
+            k = (round(float(fac["lat"]), 4), round(float(fac["lon"]), 4))
+            if k not in seen_coords:
+                seen_coords.add(k)
+                bases.append({"nombre": f"{f_nom} ({fac.get('tipo', 'Base')})", "lat": float(fac["lat"]), "lon": float(fac["lon"])})
+
+    return bases
+
+
 def _build_unified_company_options(
     gdf_completo,
     col_operadora: str,
@@ -1117,19 +1174,51 @@ def render_collaborative_tab(
             sel_lbl = st.selectbox("Seleccionar equipo a actualizar:", options=list(eq_labels.keys()), key="colab_sel_eq")
             selected_eq = eq_labels[sel_lbl]
 
+        # Empresa Principal y Estado fuera del form para habilitar el selector reactivo de Base cuando Estado == "En Base"
+        c_pre1, c_pre2 = st.columns([1.6, 1.0])
+        with c_pre1:
+            emp_opts = company_names + ["➕ Otra empresa..."]
+            sel_emp_norm = normalize_company_name(str(selected_eq.get("empresa") or "")) if selected_eq else ""
+            if sel_emp_norm and sel_emp_norm in emp_opts:
+                def_emp_idx = emp_opts.index(sel_emp_norm)
+            elif selected_eq and selected_eq.get("empresa") in emp_opts:
+                def_emp_idx = emp_opts.index(selected_eq["empresa"])
+            else:
+                def_emp_idx = 0
+            emp_sel = st.selectbox("Empresa Principal *", options=emp_opts, index=def_emp_idx, key="colab_emp_sel")
+            emp_other = ""
+            if emp_sel == "➕ Otra empresa...":
+                emp_other = st.text_input("Escribí el nombre de la nueva empresa:", value="", key="colab_emp_other")
+        with c_pre2:
+            est_opts = ["activo", "en_base", "inactivo"]
+            def_est_idx = est_opts.index(selected_eq.get("estado", "activo")) if (selected_eq and selected_eq.get("estado") in est_opts) else 0
+            est_sel = st.selectbox(
+                "Estado *",
+                options=est_opts,
+                index=def_est_idx,
+                format_func=lambda s: {"activo": "Operativo Actual", "en_base": "En Base", "inactivo": "Inactivo"}.get(s, s),
+                key="colab_est_sel",
+            )
+
+        selected_base_coords: Optional[tuple] = None
+        if est_sel == "en_base":
+            _eff_emp_base = emp_other.strip() if emp_sel == "➕ Otra empresa..." else emp_sel
+            comp_bases = _find_company_bases(_eff_emp_base, companies, fixed_facs_all)
+            if comp_bases:
+                base_map = {f"🏢 {b['nombre']} ({b['lat']:.5f}, {b['lon']:.5f})": b for b in comp_bases}
+                base_choice = st.selectbox(
+                    f"Seleccionar base registrada de {_eff_emp_base} (ubicación actual):",
+                    options=list(base_map.keys()) + ["Ingresar coordenadas manualmente..."],
+                    key="colab_sel_company_base",
+                )
+                if base_choice in base_map:
+                    b_sel = base_map[base_choice]
+                    selected_base_coords = (b_sel["lat"], b_sel["lon"])
+            else:
+                st.caption(f"ℹ️ No hay bases registradas para **{_eff_emp_base}** todavía. Podés ingresar las coordenadas abajo o cargar su base en la pestaña *Planta Fija / Base / Almacén*.")
+
         with st.form("form_colab_aporte", clear_on_submit=False):
-            c1, c2, c3 = st.columns([1.4, 1.4, 1.2])
-            with c1:
-                emp_opts = company_names + ["➕ Otra empresa..."]
-                sel_emp_norm = normalize_company_name(str(selected_eq.get("empresa") or "")) if selected_eq else ""
-                if sel_emp_norm and sel_emp_norm in emp_opts:
-                    def_emp_idx = emp_opts.index(sel_emp_norm)
-                elif selected_eq and selected_eq.get("empresa") in emp_opts:
-                    def_emp_idx = emp_opts.index(selected_eq["empresa"])
-                else:
-                    def_emp_idx = 0
-                emp_sel = st.selectbox("Empresa Principal *", options=emp_opts, index=def_emp_idx)
-                emp_other = st.text_input("Si elegiste 'Otra empresa', escribila acá:", value="")
+            c2, c3 = st.columns([1.4, 1.2])
             with c2:
                 eq_name = st.text_input(
                     "Nombre / Interno del Equipo Principal *",
@@ -1140,33 +1229,43 @@ def render_collaborative_tab(
                 def_fam_idx = MOBILE_FAMILY_NAMES.index(selected_eq["familia"]) if (selected_eq and selected_eq.get("familia") in MOBILE_FAMILY_NAMES) else 0
                 fam_sel = st.selectbox("Familia / Tipo de Equipo Móvil *", options=MOBILE_FAMILY_NAMES, index=def_fam_idx)
 
-            c4, c5 = st.columns([2, 1])
-            with c4:
-                default_coords_str = ""
-                if selected_eq and selected_eq.get("lat") is not None and selected_eq.get("lon") is not None:
-                    default_coords_str = f"{selected_eq['lat']}, {selected_eq['lon']}"
-                elif st.session_state.get("ultimas_coordenadas"):
-                    lat_u, lon_u = st.session_state["ultimas_coordenadas"]
-                    default_coords_str = f"{lat_u:.6f}, {lon_u:.6f}"
-                coords_txt = st.text_input(
-                    "Ubicación Actual (GPS copiado, Link de Google Maps o Coordenadas Decimal / GMS):",
-                    value=default_coords_str,
-                    placeholder="Latitud, Longitud o link de Google Maps",
-                )
-            with c5:
-                est_opts = ["activo", "en_base", "inactivo"]
-                def_est_idx = est_opts.index(selected_eq.get("estado", "activo")) if (selected_eq and selected_eq.get("estado") in est_opts) else 0
-                est_sel = st.selectbox("Estado:", options=est_opts, index=def_est_idx, format_func=lambda s: {"activo": "Operativo Actual", "en_base": "En Base", "inactivo": "Inactivo"}.get(s, s))
-
-            next_coords_txt = st.text_input(
-                "Próxima Locación / NEW (opcional — Link Google Maps o Coordenadas):",
-                value=(
-                    f"{selected_eq['next_lat']}, {selected_eq['next_lon']}"
-                    if (selected_eq and selected_eq.get("next_lat") is not None and selected_eq.get("next_lon") is not None)
-                    else ""
-                ),
-                placeholder="Dejar vacío si no tiene próxima locación definida",
+            default_coords_str = ""
+            if selected_base_coords is not None:
+                default_coords_str = f"{selected_base_coords[0]:.6f}, {selected_base_coords[1]:.6f}"
+            elif selected_eq and selected_eq.get("lat") is not None and selected_eq.get("lon") is not None:
+                default_coords_str = f"{selected_eq['lat']}, {selected_eq['lon']}"
+            elif st.session_state.get("ultimas_coordenadas"):
+                lat_u, lon_u = st.session_state["ultimas_coordenadas"]
+                default_coords_str = f"{lat_u:.6f}, {lon_u:.6f}"
+            coords_txt = st.text_input(
+                "Ubicación Actual (Base elegida, GPS copiado, Link de Google Maps o Coordenadas Decimal / GMS):",
+                value=default_coords_str,
+                placeholder="Latitud, Longitud o link de Google Maps",
             )
+
+            cn1, cn2 = st.columns([2.0, 1.0])
+            with cn1:
+                next_coords_txt = st.text_input(
+                    "Próxima Locación / NEW (opcional — Link Google Maps o Coordenadas):",
+                    value=(
+                        f"{selected_eq['next_lat']}, {selected_eq['next_lon']}"
+                        if (selected_eq and selected_eq.get("next_lat") is not None and selected_eq.get("next_lon") is not None)
+                        else ""
+                    ),
+                    placeholder="Dejar vacío si no tiene próxima locación definida",
+                )
+            with cn2:
+                _def_start_date = None
+                if selected_eq and selected_eq.get("next_start_date"):
+                    try:
+                        _def_start_date = date.fromisoformat(str(selected_eq["next_start_date"])[:10])
+                    except Exception:
+                        _def_start_date = None
+                next_start_date_val = st.date_input(
+                    "📅 Fecha estimada de inicio (NEW, opcional):",
+                    value=_def_start_date,
+                    format="DD/MM/YYYY",
+                )
 
             st.markdown("##### 🔧 Equipos / Empresas Adicionales y Detalles de la Locación")
             existing_extras = (selected_eq.get("extras") or []) if selected_eq else []
@@ -1252,6 +1351,7 @@ def render_collaborative_tab(
                         "next_yacimiento": nyac,
                         "next_operadora": nop,
                         "next_label": f"{eq_name.strip()} - NEW" if nlat_v is not None else "",
+                        "next_start_date": next_start_date_val.isoformat() if next_start_date_val else "",
                         "extras": clean_extras,
                         "detalles": detalles_txt.strip(),
                         "source": "colaborativo",

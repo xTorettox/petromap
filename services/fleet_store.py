@@ -382,6 +382,7 @@ def upsert_equipment(eq: Dict[str, Any], autor: str = "Sistema") -> Dict[str, An
         "next_yacimiento": str(eq.get("next_yacimiento") if "next_yacimiento" in eq else (existing.get("next_yacimiento", "") if existing else "")).strip(),
         "next_operadora": str(eq.get("next_operadora") if "next_operadora" in eq else (existing.get("next_operadora", "") if existing else "")).strip(),
         "next_label": str(eq.get("next_label") if "next_label" in eq else (existing.get("next_label", "") if existing else "")).strip(),
+        "next_start_date": str(eq.get("next_start_date") if "next_start_date" in eq else (existing.get("next_start_date", "") if existing else "")).strip(),
         "extras": extras_val,
         "suggestions": sugg_val,
         "detalles": str(eq.get("detalles") if "detalles" in eq else (existing.get("detalles", "") if existing else "")).strip(),
@@ -403,7 +404,7 @@ def upsert_equipment(eq: Dict[str, Any], autor: str = "Sistema") -> Dict[str, An
         try:
             r_sb = requests.post(f"{sb_url}/rest/v1/pm_equipment?on_conflict=id", headers=headers, json=[rec], timeout=5)
             if r_sb.status_code >= 400:
-                rec_compat = {k: v for k, v in rec.items() if k not in ("autor_avatar", "autor_color", "suggestions")}
+                rec_compat = {k: v for k, v in rec.items() if k not in ("autor_avatar", "autor_color", "suggestions", "next_start_date")}
                 requests.post(f"{sb_url}/rest/v1/pm_equipment?on_conflict=id", headers=headers, json=[rec_compat], timeout=5)
         except Exception:
             pass
