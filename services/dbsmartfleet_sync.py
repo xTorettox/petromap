@@ -561,37 +561,27 @@ def _build_dbsf_pin_icon(local_id: str, color_hex: str, engine_on: bool) -> foli
 
 
 def _build_dbsf_short_tooltip(v: Dict[str, Any]) -> str:
+    color_hex = _dbsf_pin_color(v)
     lid = esc(v.get("local_id") or "S/D")
     brand_mod = esc(f"{v.get('brand_description', '')} {v.get('model_name', '')}".strip() or v.get("model_description") or "Equipo Sullair")
-    cli = esc(v.get("client_description") or "Sin cliente")
-    return f"{lid} · {brand_mod} · {cli}"
-
-
-def _build_dbsf_popup_html(v: Dict[str, Any]) -> str:
-    lid = esc(v.get("local_id") or "S/D")
-    brand_mod = esc(f"{v.get('brand_description', '')} {v.get('model_name', '')}".strip() or "Equipo Sullair")
-    mod_desc = esc(v.get("model_description") or "")
     code = esc(v.get("equipment_status_code") or ("ALQ" if v.get("is_rented") else "DISP"))
-    eng_txt = "Motor ON" if v.get("engine_on") else "Motor OFF"
-    eng_bg = "#DCFCE7;color:#166534" if v.get("engine_on") else "#F1F5F9;color:#475569"
-    code_bg = "#DCFCE7;color:#006837" if v.get("is_rented") else "#E2E8F0;color:#334155"
+    eng_txt = "MOTOR ON" if v.get("engine_on") else "MOTOR OFF"
+    eng_style = "background:#DCFCE7;color:#166534;border:1px solid #4ADE80;" if v.get("engine_on") else "background:#F1F5F9;color:#475569;border:1px solid #CBD5E1;"
+    code_style = "background:#DCFCE7;color:#006837;border:1px solid #86EFAC;" if v.get("is_rented") else "background:#E2E8F0;color:#334155;border:1px solid #CBD5E1;"
 
     cli = esc(v.get("client_description") or "Sin cliente asignado")
-    ct = esc(v.get("contract_type_description") or "-")
-    branch = esc(v.get("branch_description") or "-")
-
     yac = esc(v.get("yacimiento_detectado") or "")
     op = esc(v.get("operadora_detectada") or "")
-    zona = esc(v.get("zone_description") or branch)
-    if yac or op:
-        loc_line = f"<div><b>Ubicación:</b> {yac or '-'} | {op or '-'} · <b>Zona:</b> {zona}</div>"
-    else:
-        loc_line = f"<div><b>Zona / Sucursal:</b> {zona} ({branch})</div>"
+    zona = esc(v.get("zone_description") or v.get("branch_description") or "—")
+    loc_line = (
+        f'<div><b>Yacimiento:</b> {yac or "Sin datos"} | <b>Operadora:</b> {op or "Sin datos"}</div>'
+        if (yac or op)
+        else f'<div><b>Zona / Sucursal:</b> {zona}</div>'
+    )
 
     hrs = v.get("cumulative_operational_hours")
     hrs_str = esc(f"{hrs:,.1f} hs".replace(",", ".")) if hrs is not None else "S/D"
-    loc_date = esc(v.get("location_date") or "-")
-    next_srv = esc(v.get("next_service") or "-")
+    next_srv = esc(v.get("next_service") or "—")
     days_srv = v.get("days_to_service")
     srv_extra = esc(f" ({days_srv} d)") if days_srv is not None else ""
 
@@ -601,30 +591,94 @@ def _build_dbsf_popup_html(v: Dict[str, Any]) -> str:
     d_nqn = esc(v.get("dist_neuquen_km", "-"))
     d_ane = esc(v.get("dist_anelo_km", "-"))
 
-    u_nqn = build_gmaps_directions_url(DEFAULT_NQN_COORDS[0], DEFAULT_NQN_COORDS[1], lat, lon)
-    u_ane = build_gmaps_directions_url(DEFAULT_ANELO_COORDS[0], DEFAULT_ANELO_COORDS[1], lat, lon)
+    return (
+        f'<div style="font-family:system-ui,-apple-system,sans-serif;font-size:12px;line-height:1.38;min-width:230px;max-width:305px;width:100%;white-space:normal;word-wrap:break-word;overflow-wrap:break-word;box-sizing:border-box;color:#0F172A;">'
+        f'<div style="display:flex;align-items:center;justify-content:space-between;gap:6px;flex-wrap:wrap;border-bottom:2px solid {color_hex};padding-bottom:4px;margin-bottom:5px;">'
+        f'<strong style="font-size:13px;color:{color_hex};">{lid}</strong>'
+        f'<span style="display:inline-flex;gap:4px;flex-wrap:wrap;">'
+        f'<span style="{code_style}padding:1px 6px;border-radius:999px;font-size:9.5px;font-weight:800;">{code}</span>'
+        f'<span style="{eng_style}padding:1px 6px;border-radius:999px;font-size:9.5px;font-weight:800;">{eng_txt}</span>'
+        f'</span></div>'
+        f'<div><b>Equipo:</b> {brand_mod}</div>'
+        f'<div><b>Cliente:</b> {cli}</div>'
+        f'{loc_line}'
+        f'<div style="margin-top:3px;color:#334155;"><b>Horómetro:</b> {hrs_str} · <b>Próx. service:</b> {next_srv}{srv_extra}</div>'
+        f'<div style="margin-top:4px;font-family:monospace;font-size:10.8px;color:#334155;">📍 {lat:.5f}, {lon:.5f}<br><span style="color:#64748B;">GMS: {gms}</span></div>'
+        f'<div style="margin-top:4px;padding-top:4px;border-top:1px dashed #CBD5E1;font-size:11.5px;"><b>Dist. Base Neuquén:</b> {d_nqn} km &nbsp;|&nbsp; <b>Base Añelo:</b> {d_ane} km</div>'
+        f'<div style="margin-top:3px;font-size:10px;color:#059669;font-weight:700;">Clic en el pin para abrir/copiar &quot;Cómo llegar&quot;</div>'
+        f'</div>'
+    )
+
+
+def _build_dbsf_popup_html(v: Dict[str, Any]) -> str:
+    color_hex = _dbsf_pin_color(v)
+    lid = esc(v.get("local_id") or "S/D")
+    brand_mod = esc(f"{v.get('brand_description', '')} {v.get('model_name', '')}".strip() or "Equipo Sullair")
+    mod_desc = esc(v.get("model_description") or "")
+    code = esc(v.get("equipment_status_code") or ("ALQ" if v.get("is_rented") else "DISP"))
+    eng_txt = "MOTOR ON" if v.get("engine_on") else "MOTOR OFF"
+    eng_style = "background:#DCFCE7;color:#166534;border:1px solid #4ADE80;" if v.get("engine_on") else "background:#F1F5F9;color:#475569;border:1px solid #CBD5E1;"
+    code_style = "background:#DCFCE7;color:#006837;border:1px solid #86EFAC;" if v.get("is_rented") else "background:#E2E8F0;color:#334155;border:1px solid #CBD5E1;"
+
+    cli = esc(v.get("client_description") or "Sin cliente asignado")
+    ct = esc(v.get("contract_type_description") or "—")
+    branch = esc(v.get("branch_description") or "—")
+
+    yac = esc(v.get("yacimiento_detectado") or "")
+    op = esc(v.get("operadora_detectada") or "")
+    zona = esc(v.get("zone_description") or branch)
+    if yac or op:
+        loc_line = f'<div><b>Yacimiento:</b> {yac or "—"} | <b>Operadora:</b> {op or "—"}</div><div><b>Zona:</b> {zona}</div>'
+    else:
+        loc_line = f'<div><b>Zona / Sucursal:</b> {zona} ({branch})</div>'
+
+    hrs = v.get("cumulative_operational_hours")
+    hrs_str = esc(f"{hrs:,.1f} hs".replace(",", ".")) if hrs is not None else "S/D"
+    loc_date = esc(v.get("location_date") or "—")
+    next_srv = esc(v.get("next_service") or "—")
+    days_srv = v.get("days_to_service")
+    srv_extra = esc(f" ({days_srv} d)") if days_srv is not None else ""
+
+    lat = float(v["lat"])
+    lon = float(v["lon"])
+    gms = esc(v.get("coordenadas_gms") or decimal_to_gms(lat, lon))
+    d_nqn = esc(v.get("dist_neuquen_km", "-"))
+    d_ane = esc(v.get("dist_anelo_km", "-"))
+
+    url_nqn = html.escape(build_gmaps_directions_url(DEFAULT_NQN_COORDS[0], DEFAULT_NQN_COORDS[1], lat, lon), quote=True)
+    url_ane = html.escape(build_gmaps_directions_url(DEFAULT_ANELO_COORDS[0], DEFAULT_ANELO_COORDS[1], lat, lon), quote=True)
     mod_sub = f'<div style="font-size:11px;color:#475569;margin-bottom:4px;">{mod_desc}</div>' if mod_desc else ""
 
     return (
-        f'<div style="font-family:-apple-system,BlinkMacSystemFont,Segoe UI,Roboto,sans-serif;font-size:12px;line-height:1.4;color:#0F172A;min-width:245px;max-width:315px;">'
-        f'<div style="border-bottom:1.5px solid #007A33;padding-bottom:4px;margin-bottom:4px;font-weight:800;font-size:12.6px;color:#064E3B;">{lid} — {brand_mod}</div>'
+        f'<div style="font-family:system-ui,-apple-system,sans-serif;font-size:12px;line-height:1.4;min-width:265px;max-width:330px;color:#0F172A;">'
+        f'<div style="display:flex;align-items:center;justify-content:space-between;gap:6px;flex-wrap:wrap;border-bottom:2.5px solid {color_hex};padding-bottom:5px;margin-bottom:6px;">'
+        f'<strong style="font-size:13.5px;color:{color_hex};">{lid} — {brand_mod}</strong>'
+        f'<span style="display:inline-flex;gap:4px;">'
+        f'<span style="{code_style}padding:1px 6px;border-radius:999px;font-size:9.5px;font-weight:800;">{code}</span>'
+        f'<span style="{eng_style}padding:1px 6px;border-radius:999px;font-size:9.5px;font-weight:800;">{eng_txt}</span>'
+        f'</span></div>'
         f'{mod_sub}'
-        f'<div style="display:flex;gap:5px;margin-bottom:5px;flex-wrap:wrap;">'
-        f'<span style="padding:1px 7px;border-radius:999px;font-weight:700;font-size:10.5px;background:{code_bg};">{code}</span>'
-        f'<span style="padding:1px 7px;border-radius:999px;font-weight:700;font-size:10.5px;background:{eng_bg};">{eng_txt}</span>'
-        f'</div>'
         f'<div><b>Cliente:</b> {cli} · <b>Contrato:</b> {ct}</div>'
         f'{loc_line}'
-        f'<div style="margin-top:4px;padding:4px 6px;background:#F8FAFC;border:1px solid #E2E8F0;border-radius:6px;">'
+        f'<div style="margin-top:5px;padding:5px 7px;background:#F8FAFC;border:1px solid #E2E8F0;border-radius:6px;font-size:11.5px;">'
         f'<b>Horómetro:</b> {hrs_str} · <b>Último GPS:</b> {loc_date}<br/>'
         f'<b>Próx. service:</b> {next_srv}{srv_extra}'
         f'</div>'
-        f'<div style="margin-top:4px;font-family:monospace;font-size:11px;color:#334155;">{lat:.5f}, {lon:.5f} · {gms}</div>'
-        f'<div style="margin-top:3px;font-size:11.5px;"><b>Dist. Base Neuquén:</b> {d_nqn} km | <b>Base Añelo:</b> {d_ane} km</div>'
-        f'<div style="margin-top:6px;display:flex;gap:6px;flex-wrap:wrap;">'
-        f'<a href="{u_nqn}" target="_blank" rel="noopener" style="background:#006837;color:#fff;padding:3px 8px;border-radius:6px;text-decoration:none;font-weight:700;font-size:11px;">Ruta Base NQN ↗</a>'
-        f'<a href="{u_ane}" target="_blank" rel="noopener" style="background:#0284C7;color:#fff;padding:3px 8px;border-radius:6px;text-decoration:none;font-weight:700;font-size:11px;">Ruta Base Añelo ↗</a>'
-        f'</div></div>'
+        f'<div style="margin-top:4px;font-family:monospace;font-size:10.8px;color:#334155;">📍 {lat:.6f}, {lon:.6f}<br><span style="color:#64748B;">GMS: {gms}</span></div>'
+        f'<div style="margin-top:7px;padding:6px 8px;background:#F0FDF4;border:1px solid #BBF7D0;border-radius:8px;">'
+        f'<div style="font-size:11px;font-weight:800;color:#065F46;margin-bottom:4px;">📏 Distancias y Rutas Google Maps</div>'
+        f'<div style="display:flex;align-items:center;justify-content:space-between;gap:6px;margin-bottom:4px;">'
+        f'<span><b>Base Neuquén:</b> {d_nqn} km</span>'
+        f'<span style="display:inline-flex;gap:4px;">'
+        f'<a href="{url_nqn}" target="_blank" rel="noopener" style="background:#006837;color:#FFF;text-decoration:none;padding:2px 7px;border-radius:5px;font-size:10.5px;font-weight:700;">Ir ↗</a>'
+        f'<button type="button" onclick="navigator.clipboard&&navigator.clipboard.writeText(\'{url_nqn}\');this.innerText=\'✓\';" style="background:#FFF;color:#006837;border:1px solid #006837;padding:2px 6px;border-radius:5px;font-size:10.5px;font-weight:700;cursor:pointer;" title="Copiar link Cómo llegar desde Neuquén">Copiar</button>'
+        f'</span></div>'
+        f'<div style="display:flex;align-items:center;justify-content:space-between;gap:6px;">'
+        f'<span><b>Base Añelo:</b> {d_ane} km</span>'
+        f'<span style="display:inline-flex;gap:4px;">'
+        f'<a href="{url_ane}" target="_blank" rel="noopener" style="background:#006837;color:#FFF;text-decoration:none;padding:2px 7px;border-radius:5px;font-size:10.5px;font-weight:700;">Ir ↗</a>'
+        f'<button type="button" onclick="navigator.clipboard&&navigator.clipboard.writeText(\'{url_ane}\');this.innerText=\'✓\';" style="background:#FFF;color:#006837;border:1px solid #006837;padding:2px 6px;border-radius:5px;font-size:10.5px;font-weight:700;cursor:pointer;" title="Copiar link Cómo llegar desde Añelo">Copiar</button>'
+        f'</span></div></div></div>'
     )
 
 
@@ -647,7 +701,7 @@ def add_dbsmartfleet_layer_to_map(
         folium.Marker(
             location=[float(v["lat"]), float(v["lon"])],
             icon=icon,
-            tooltip=folium.Tooltip(_build_dbsf_short_tooltip(v), sticky=False),
+            tooltip=folium.Tooltip(_build_dbsf_short_tooltip(v), sticky=True),
             popup=folium.Popup(_build_dbsf_popup_html(v), max_width=340),
         ).add_to(cluster)
     cluster.add_to(mapa)
