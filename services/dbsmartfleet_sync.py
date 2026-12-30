@@ -32,6 +32,7 @@ from .geo_helpers import (
     build_gmaps_directions_url,
     decimal_to_gms,
     haversine_km,
+    normalize_company_name,
 )
 
 _DATA_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "data")
@@ -213,6 +214,7 @@ def _normalize_vehicle(raw: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         "zone_description": zone_desc,
         "client_id": str(raw.get("client_id") or "").strip(),
         "client_description": str(raw.get("client_description") or "").strip(),
+        "client_canonical": normalize_company_name(str(raw.get("client_description") or "")),
         "billing_status": billing_status,
         "is_rented": is_rented,
         "equipment_status_code": eq_status_code,
@@ -233,6 +235,7 @@ def _normalize_vehicle(raw: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         "dist_anelo_km": dist_ane,
         "yacimiento_detectado": "",
         "operadora_detectada": "",
+        "operadora_detectada_canonical": "",
         "provincia_detectada": "",
         "in_cuenca_neuquina": bool(in_cuenca_bbox),
     }
@@ -268,6 +271,7 @@ def _enrich_with_areas(
                 row = matches.iloc[0]
                 v["yacimiento_detectado"] = str(row.get(col_nombre) or "").strip()
                 v["operadora_detectada"] = str(row.get(col_operadora) or "").strip()
+                v["operadora_detectada_canonical"] = normalize_company_name(v["operadora_detectada"])
                 if has_prov:
                     v["provincia_detectada"] = str(row.get("provincia") or "").strip()
                 v["in_cuenca_neuquina"] = True
@@ -436,10 +440,22 @@ def filter_dbsmartfleet_vehicles(
     filter_yacimientos: Optional[List[str]] = None,
     filter_provincias: Optional[List[str]] = None,
 ) -> List[Dict[str, Any]]:
-    cli_set = {x.strip().lower() for x in (filter_clients or []) if x}
+    cli_set = set()
+    for x in (filter_clients or []):
+        if x:
+            cli_set.add(x.strip().lower())
+            cn = normalize_company_name(x).lower()
+            if cn:
+                cli_set.add(cn)
     br_set = {x.strip().lower() for x in (filter_branches or []) if x}
     mod_set = {x.strip().lower() for x in (filter_models or []) if x}
-    op_set = {x.strip().lower() for x in (filter_operadoras or []) if x}
+    op_set = set()
+    for x in (filter_operadoras or []):
+        if x:
+            op_set.add(x.strip().lower())
+            cn = normalize_company_name(x).lower()
+            if cn:
+                op_set.add(cn)
     yac_set = {x.strip().lower() for x in (filter_yacimientos or []) if x}
     prov_set = {x.strip().lower() for x in (filter_provincias or []) if x}
     q_id = (search_local_id or "").strip().lower()
@@ -459,7 +475,9 @@ def filter_dbsmartfleet_vehicles(
         if commercial_mode.startswith("Solo Alquilados") and not v.get("is_rented"):
             continue
 
-        if cli_set and str(v.get("client_description") or "").strip().lower() not in cli_set:
+        cli_raw_low = str(v.get("client_description") or "").strip().lower()
+        cli_can_low = str(v.get("client_canonical") or normalize_company_name(cli_raw_low)).strip().lower()
+        if cli_set and cli_raw_low not in cli_set and cli_can_low not in cli_set:
             continue
 
         if br_set:
@@ -475,8 +493,13 @@ def filter_dbsmartfleet_vehicles(
 
         if op_set:
             op_det = str(v.get("operadora_detectada") or "").strip().lower()
-            cli_low = str(v.get("client_description") or "").strip().lower()
-            if op_det not in op_set and cli_low not in op_set:
+            op_can = str(v.get("operadora_detectada_canonical") or normalize_company_name(op_det)).strip().lower()
+            if (
+                op_det not in op_set
+                and op_can not in op_set
+                and cli_raw_low not in op_set
+                and cli_can_low not in op_set
+            ):
                 continue
 
         if yac_set:

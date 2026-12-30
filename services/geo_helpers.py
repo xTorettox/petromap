@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import html
 import math
+import re
 import unicodedata
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional, Tuple
@@ -162,6 +163,107 @@ FIXED_FACILITY_TYPES: List[str] = [
 def _strip_accents_lower(text: str) -> str:
     s = unicodedata.normalize("NFKD", str(text or ""))
     return "".join(ch for ch in s if not unicodedata.combining(ch)).lower().strip()
+
+
+_COMPANY_ALIAS_RULES: List[Tuple[Tuple[str, ...], str]] = [
+    (("ypf",), "YPF"),
+    (("vista energy", "vista oil", "vista"), "Vista"),
+    (("pan american energy", "panamerican", "pae"), "Pan American Energy"),
+    (("pluspetrol",), "Pluspetrol"),
+    (("tecpetrol",), "Tecpetrol"),
+    (("pampa energia", "pampa"), "Pampa Energía"),
+    (("shell",), "Shell"),
+    (("total austral", "totalenergies", "total energies"), "TotalEnergies"),
+    (("chevron",), "Chevron"),
+    (("phoenix global",), "Phoenix Global Resources"),
+    (("geopark",), "GeoPark"),
+    (("techint",), "Techint"),
+    (("pecom",), "Pecom"),
+    (("sacde",), "SACDE"),
+    (("chediack",), "Chediack"),
+    (("halliburton",), "Halliburton"),
+    (("schlumberger", "slb"), "SLB"),
+    (("helmerich", "h&p", "h & p"), "H&P"),
+    (("nabors",), "Nabors"),
+    (("san antonio internacional", "san antonio", "sai"), "San Antonio Internacional"),
+    (("weatherford",), "Weatherford"),
+    (("baker hughes",), "Baker Hughes"),
+    (("calfrac",), "Calfrac"),
+    (("tenaris",), "Tenaris"),
+    (("aesa", "a-evangelista", "evangelista"), "AESA"),
+    (("sullair",), "Sullair Argentina"),
+    (("expro",), "Expro"),
+    (("dls archer", "dls"), "DLS"),
+    (("gas y petroleo", "gyp"), "GyP"),
+    (("capex",), "Capex"),
+    (("compania general de combustibles", "cgc"), "CGC"),
+    (("tango energy", "aconcagua"), "TanGo Energy"),
+    (("medanito",), "Medanito"),
+    (("entre lomas",), "Entre Lomas"),
+    (("exxonmobil", "exxon"), "ExxonMobil"),
+    (("equinor",), "Equinor"),
+    (("wintershall",), "Wintershall"),
+    (("petronas",), "Petronas"),
+    (("ocasa",), "OCASA"),
+]
+
+_LEGAL_SUFFIX_RE = re.compile(
+    r"\b("
+    r"s\.?\s*a\.?\s*c\.?\s*i\.?\s*f\.?\s*i\.?\s*a\.?|"
+    r"s\.?\s*a\.?\s*c\.?\s*i\.?\s*f\.?|"
+    r"s\.?\s*a\.?\s*i\.?\s*c\.?\s*a\.?|"
+    r"s\.?\s*a\.?\s*c\.?\s*e\.?\s*i\.?|"
+    r"s\.?\s*a\.?\s*c\.?\s*i\.?|"
+    r"s\.?\s*a\.?\s*u\.?|"
+    r"s\.?\s*r\.?\s*l\.?|"
+    r"s\.?\s*a\.?|"
+    r"s\.?\s*l\.?|"
+    r"s\.?\s*h\.?|"
+    r"cia\.?|"
+    r"sucursal\s+argentina"
+    r")\b",
+    flags=re.IGNORECASE,
+)
+
+
+def normalize_company_name(raw_name: str) -> str:
+    """
+    Unifica razones sociales fiscales y variantes de escritura hacia un nombre canónico limpio.
+    """
+    s = str(raw_name or "").strip()
+    if not s or s.lower() in ("nan", "none", "null", "sin operadora", "-"):
+        return ""
+
+    norm = _strip_accents_lower(s)
+    norm_clean = re.sub(r"[^a-z0-9&\s]", " ", norm)
+    norm_clean = re.sub(r"\s+", " ", norm_clean).strip()
+
+    for keywords, canonical in _COMPANY_ALIAS_RULES:
+        for kw in keywords:
+            if len(kw) <= 3:
+                if re.search(rf"\b{re.escape(kw)}\b", norm_clean):
+                    return canonical
+            elif kw in norm_clean:
+                return canonical
+
+    cleaned = _LEGAL_SUFFIX_RE.sub(" ", s)
+    cleaned = re.sub(r"[.,;]+", " ", cleaned)
+    cleaned = re.sub(r"\s+", " ", cleaned).strip(" -/")
+    if not cleaned:
+        cleaned = s
+
+    words = []
+    for w in cleaned.split():
+        if len(w) <= 4 and w.isupper() and w.isalpha():
+            words.append(w)
+        else:
+            words.append(w.capitalize())
+    return " ".join(words)
+
+
+def get_canonical_company_catalog() -> List[str]:
+    """Devuelve la lista ordenada de nombres canónicos conocidos de empresas y operadoras."""
+    return sorted({canonical for _, canonical in _COMPANY_ALIAS_RULES})
 
 
 def classify_fixed_facility_type(nombre: str, detalle: str = "", raw_tipo: str = "") -> str:

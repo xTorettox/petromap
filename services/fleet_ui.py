@@ -41,7 +41,9 @@ from .geo_helpers import (
     build_svg_pin_icon,
     compute_staleness_alerts,
     get_base_coords_from_list,
+    get_canonical_company_catalog,
     haversine_km,
+    normalize_company_name,
     resolve_area_operadora,
 )
 from .gis_facilities_sync import (
@@ -56,9 +58,11 @@ from .gis_facilities_sync import (
 )
 from .hp_kml_sync import HP_KML_URL, sync_hp_kml_to_store
 from .dbsmartfleet_sync import (
+    _load_snapshot as _load_dbsf_snapshot,
     fetch_dbsmartfleet_vehicles,
     get_dbsmartfleet_config,
     get_dbsmartfleet_credentials,
+    is_dbsmartfleet_enabled,
     load_dbsmartfleet_status,
     set_dbsmartfleet_config,
 )
@@ -174,7 +178,13 @@ def filter_fleet_and_facilities(
     Al abrir: Flota móvil ON, Instalaciones manuales ON, GIS masivo OFF (se activa si el usuario
     enciende el toggle o filtra explícitamente una operadora/yacimiento).
     """
-    op_set = {s.strip().lower() for s in (filter_operadoras or []) if s}
+    op_set = set()
+    for s in (filter_operadoras or []):
+        if s:
+            op_set.add(s.strip().lower())
+            cn = normalize_company_name(s).lower()
+            if cn:
+                op_set.add(cn)
     yac_set = {s.strip().lower() for s in (filter_yacimientos or []) if s}
     prov_set = {s.strip().lower() for s in (filter_provincias or []) if s}
     fam_set = set(filter_mobile_families) if filter_mobile_families is not None else None
@@ -212,9 +222,13 @@ def filter_fleet_and_facilities(
             fam = str(eq.get("familia") or "Perforador (RIG)").strip()
             if fam_set is not None and fam not in fam_set:
                 continue
-            emp_low = str(eq.get("empresa") or "").strip().lower()
-            op_low = str(eq.get("operadora") or "").strip().lower()
-            if op_set and (emp_low not in op_set and op_low not in op_set):
+            emp_raw = str(eq.get("empresa") or "").strip()
+            op_raw = str(eq.get("operadora") or "").strip()
+            emp_low = emp_raw.lower()
+            op_low = op_raw.lower()
+            emp_can = normalize_company_name(emp_raw).lower()
+            op_can = normalize_company_name(op_raw).lower()
+            if op_set and (emp_low not in op_set and op_low not in op_set and emp_can not in op_set and op_can not in op_set):
                 continue
             yac_low = str(eq.get("yacimiento") or "").strip().lower()
             if yac_set and yac_low not in yac_set:
@@ -241,9 +255,13 @@ def filter_fleet_and_facilities(
         ftipo = str(fac.get("tipo") or "Otra Instalación Fija").strip()
         if sub_set is not None and ftipo not in sub_set:
             continue
-        emp_low = str(fac.get("empresa") or "").strip().lower()
-        op_low = str(fac.get("operadora") or "").strip().lower()
-        if op_set and (emp_low not in op_set and op_low not in op_set):
+        emp_raw = str(fac.get("empresa") or "").strip()
+        op_raw = str(fac.get("operadora") or "").strip()
+        emp_low = emp_raw.lower()
+        op_low = op_raw.lower()
+        emp_can = normalize_company_name(emp_raw).lower()
+        op_can = normalize_company_name(op_raw).lower()
+        if op_set and (emp_low not in op_set and op_low not in op_set and emp_can not in op_set and op_can not in op_set):
             continue
         yac_low = str(fac.get("yacimiento") or "").strip().lower()
         if yac_set and yac_low not in yac_set:
@@ -329,7 +347,7 @@ def render_header_summary_popovers(
                     by_cli: Dict[str, int] = {}
                     by_mod: Dict[str, int] = {}
                     for v in dbsf_list:
-                        cli_v = str(v.get("client_description") or "").strip()
+                        cli_v = str(v.get("client_canonical") or normalize_company_name(str(v.get("client_description") or ""))).strip()
                         if cli_v:
                             by_cli[cli_v] = by_cli.get(cli_v, 0) + 1
                         mod_v = f"{v.get('brand_description', '')} {v.get('model_name', '')}".strip()
@@ -1028,6 +1046,37 @@ def render_gps_capture_widget() -> None:
     )
 
 
+def _build_unified_company_options(
+    gdf_completo,
+    col_operadora: str,
+    companies: List[Dict[str, Any]],
+    equipment: List[Dict[str, Any]],
+    fixed_facs: List[Dict[str, Any]],
+) -> List[str]:
+    """Construye la lista unificada y normalizada de empresas/operadoras de todas las fuentes."""
+    names = set(get_canonical_company_catalog())
+    for c in companies or []:
+        cn = normalize_company_name(str(c.get("nombre") or ""))
+        if cn:
+            names.add(cn)
+    if gdf_completo is not None and not getattr(gdf_completo, "empty", True) and col_operadora in gdf_completo.columns:
+        for raw_op in gdf_completo[col_operadora].dropna().astype(str).tolist():
+            cn = normalize_company_name(raw_op)
+            if cn:
+                names.add(cn)
+    for rec in list(equipment or []) + list(fixed_facs or []):
+        for k in ("empresa", "operadora"):
+            cn = normalize_company_name(str(rec.get(k) or ""))
+            if cn:
+                names.add(cn)
+    if is_dbsmartfleet_enabled():
+        for v in _load_dbsf_snapshot():
+            cn = str(v.get("client_canonical") or normalize_company_name(str(v.get("client_description") or ""))).strip()
+            if cn:
+                names.add(cn)
+    return sorted(names)
+
+
 def render_collaborative_tab(
     current_user_name: str,
     gdf_completo,
@@ -1050,8 +1099,9 @@ def render_collaborative_tab(
     ])
 
     companies = load_companies()
-    company_names = [c["nombre"] for c in companies]
     equipment = load_equipment()
+    fixed_facs_all = load_fixed_facilities()
+    company_names = _build_unified_company_options(gdf_completo, col_operadora, companies, equipment, fixed_facs_all)
 
     with tab_col_eq:
         mode = st.radio(
@@ -1071,7 +1121,13 @@ def render_collaborative_tab(
             c1, c2, c3 = st.columns([1.4, 1.4, 1.2])
             with c1:
                 emp_opts = company_names + ["➕ Otra empresa..."]
-                def_emp_idx = emp_opts.index(selected_eq["empresa"]) if (selected_eq and selected_eq.get("empresa") in emp_opts) else 0
+                sel_emp_norm = normalize_company_name(str(selected_eq.get("empresa") or "")) if selected_eq else ""
+                if sel_emp_norm and sel_emp_norm in emp_opts:
+                    def_emp_idx = emp_opts.index(sel_emp_norm)
+                elif selected_eq and selected_eq.get("empresa") in emp_opts:
+                    def_emp_idx = emp_opts.index(selected_eq["empresa"])
+                else:
+                    def_emp_idx = 0
                 emp_sel = st.selectbox("Empresa Principal *", options=emp_opts, index=def_emp_idx)
                 emp_other = st.text_input("Si elegiste 'Otra empresa', escribila acá:", value="")
             with c2:
@@ -1208,7 +1264,7 @@ def render_collaborative_tab(
                         str(_sso_p.get("username") or ""),
                         "pin_created",
                         event_label=f"{final_emp} - {eq_name.strip()}",
-                        meta={"kind": "equipment", "tipo": tipo_eq},
+                        meta={"kind": "equipment", "tipo": fam_sel},
                     )
                     st.success(f"✅ Aporte guardado por **{current_user_name}** para **{final_emp} — {eq_name.strip()}**.")
                     st.rerun()
@@ -1270,11 +1326,12 @@ def render_collaborative_tab(
                 def_ft_idx = FIXED_FACILITY_TYPES.index(selected_fac["tipo"]) if (selected_fac and selected_fac.get("tipo") in FIXED_FACILITY_TYPES) else 0
                 fac_type = st.selectbox("Tipo de Instalación Fija *", options=FIXED_FACILITY_TYPES, index=def_ft_idx)
             with fc3:
-                fac_emp = st.text_input(
-                    "Operadora / Empresa",
-                    value=(selected_fac.get("empresa") or selected_fac.get("operadora") or "") if selected_fac else "",
-                    placeholder="Nombre de la empresa u operadora",
-                )
+                fac_emp_opts = ["(Detectar por yacimiento)"] + company_names + ["➕ Otra empresa..."]
+                cur_fac_emp = normalize_company_name(str((selected_fac.get("empresa") or selected_fac.get("operadora") or "") if selected_fac else ""))
+                def_fe_idx = fac_emp_opts.index(cur_fac_emp) if cur_fac_emp in fac_emp_opts else 0
+                fac_emp_sel = st.selectbox("Operadora / Empresa", options=fac_emp_opts, index=def_fe_idx)
+                fac_emp_other = st.text_input("Si elegiste 'Otra empresa':", value="", key="colab_fac_emp_other")
+                fac_emp = fac_emp_other.strip() if fac_emp_sel == "➕ Otra empresa..." else ("" if fac_emp_sel == "(Detectar por yacimiento)" else fac_emp_sel)
 
             def_fac_coords = ""
             if selected_fac and selected_fac.get("lat") is not None and selected_fac.get("lon") is not None:

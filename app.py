@@ -54,7 +54,13 @@ from services.fleet_store import (
     migrate_and_classify_fixed_facilities,
 )
 from services.hp_kml_sync import sync_hp_kml_to_store
-from services.geo_helpers import FAMILY_NAMES, FIXED_FACILITY_TYPES, MOBILE_FAMILY_NAMES, compute_staleness_alerts
+from services.geo_helpers import (
+    FAMILY_NAMES,
+    FIXED_FACILITY_TYPES,
+    MOBILE_FAMILY_NAMES,
+    compute_staleness_alerts,
+    normalize_company_name,
+)
 from services.gis_facilities_sync import FILE_AREAS_NACION_CUENCA, WMS_NEUQUEN_LAYERS, sanitize_all_stored_facilities
 from services.dbsmartfleet_sync import (
     add_dbsmartfleet_layer_to_map,
@@ -1565,18 +1571,39 @@ with st.sidebar:
         else gdf_completo
     )
 
-    all_emp_set = set(gdf_scope_prov[COL_OPERADORA].dropna().astype(str).str.strip().tolist())
+    # Pre-chequeo de dbSmartFleet (si está activo) para incluir sus clientes normalizados en el selector maestro
+    dbsf_enabled = is_dbsmartfleet_enabled()
+    _dbsf_live_prefetched = None
+    dbsf_vehicles_all = []
+    if dbsf_enabled and bool(st.session_state.get("tog_dbsf_live", False)):
+        _dbsf_live_prefetched = fetch_dbsmartfleet_vehicles(
+            gdf=gdf_completo,
+            col_nombre=COL_NOMBRE,
+            col_operadora=COL_OPERADORA,
+            force_refresh=False,
+        )
+        dbsf_vehicles_all = _dbsf_live_prefetched.get("vehicles") or []
+
+    all_emp_set = set()
+    for raw_op in gdf_scope_prov[COL_OPERADORA].dropna().astype(str).tolist():
+        cn = normalize_company_name(raw_op)
+        if cn:
+            all_emp_set.add(cn)
     for e in equipment_all:
-        if e.get("empresa"):
-            all_emp_set.add(str(e["empresa"]).strip())
-        if e.get("operadora"):
-            all_emp_set.add(str(e["operadora"]).strip())
+        for field_k in ("empresa", "operadora"):
+            cn = normalize_company_name(str(e.get(field_k) or ""))
+            if cn:
+                all_emp_set.add(cn)
     for f in fixed_facilities_all:
-        if f.get("empresa"):
-            all_emp_set.add(str(f["empresa"]).strip())
-        if f.get("operadora"):
-            all_emp_set.add(str(f["operadora"]).strip())
-    all_emp_opts = sorted(x for x in all_emp_set if x and x.lower() not in ("nan", "none"))
+        for field_k in ("empresa", "operadora"):
+            cn = normalize_company_name(str(f.get(field_k) or ""))
+            if cn:
+                all_emp_set.add(cn)
+    for v_sf in dbsf_vehicles_all:
+        cn = str(v_sf.get("client_canonical") or normalize_company_name(str(v_sf.get("client_description") or ""))).strip()
+        if cn:
+            all_emp_set.add(cn)
+    all_emp_opts = sorted(all_emp_set)
 
     flt_empresas = st.multiselect(
         "Operadora / Empresa:",
@@ -1586,11 +1613,11 @@ with st.sidebar:
         key="flt_fleet_empresas",
     )
 
-    # Yacimientos / Áreas acotados dinámicamente por Provincia + Operadora
-    op_sel_low = {x.lower() for x in flt_empresas}
+    # Yacimientos / Áreas acotados dinámicamente por Provincia + Operadora (comparación canónica)
+    op_sel_low = {normalize_company_name(x).lower() for x in flt_empresas if x} | {x.strip().lower() for x in flt_empresas if x}
     if op_sel_low:
         gdf_scope_yac = gdf_scope_prov[
-            gdf_scope_prov[COL_OPERADORA].astype(str).str.strip().str.lower().isin(op_sel_low)
+            gdf_scope_prov[COL_OPERADORA].astype(str).apply(lambda s: normalize_company_name(s).lower()).isin(op_sel_low)
         ]
     else:
         gdf_scope_yac = gdf_scope_prov
@@ -1601,9 +1628,9 @@ with st.sidebar:
         if not yac_v:
             continue
         if op_sel_low:
-            e_low = str(rec_y.get("empresa") or "").strip().lower()
-            o_low = str(rec_y.get("operadora") or "").strip().lower()
-            if e_low not in op_sel_low and o_low not in op_sel_low:
+            e_can = normalize_company_name(str(rec_y.get("empresa") or "")).lower()
+            o_can = normalize_company_name(str(rec_y.get("operadora") or "")).lower()
+            if e_can not in op_sel_low and o_can not in op_sel_low:
                 continue
         all_yac_set.add(yac_v)
     all_yac_opts = sorted(x for x in all_yac_set if x and x.lower() not in ("nan", "none"))
@@ -1639,15 +1666,17 @@ with st.sidebar:
             key="tog_fixed_gis",
             help="Apagado por defecto para carga rápida. Se activa automáticamente al filtrar por Operadora o Yacimiento.",
         )
+        def _set_subtypes_all():
+            st.session_state["pm_fixed_subtypes_sel"] = list(FIXED_FACILITY_TYPES)
+
+        def _set_subtypes_none():
+            st.session_state["pm_fixed_subtypes_sel"] = []
+
         cs1, cs2 = st.columns(2)
         with cs1:
-            if st.button("Todo", key="btn_sub_all", use_container_width=True):
-                st.session_state["pm_fixed_subtypes_sel"] = list(FIXED_FACILITY_TYPES)
-                st.rerun()
+            st.button("Todo", key="btn_sub_all", use_container_width=True, on_click=_set_subtypes_all)
         with cs2:
-            if st.button("Limpiar", key="btn_sub_none", use_container_width=True):
-                st.session_state["pm_fixed_subtypes_sel"] = []
-                st.rerun()
+            st.button("Limpiar", key="btn_sub_none", use_container_width=True, on_click=_set_subtypes_none)
         flt_fixed_subtypes = st.multiselect(
             "Subtipos visibles:",
             options=FIXED_FACILITY_TYPES,
@@ -1656,11 +1685,9 @@ with st.sidebar:
         )
 
     # Bloque C: Flota Sullair en Vivo (dbSmartFleet — solo visible si el feature flag en Admin está ON)
-    dbsf_enabled = is_dbsmartfleet_enabled()
     show_dbsf_live = False
-    dbsf_vehicles_all = []
     dbsf_only_cuenca = True
-    dbsf_commercial_mode = "Todos"
+    dbsf_commercial_mode = "Solo Alquilados (ALQ / Facturando)"
     dbsf_flt_clients = []
     dbsf_flt_branches = []
     dbsf_flt_models = []
@@ -1674,7 +1701,7 @@ with st.sidebar:
                 help="Apagado por defecto para carga rápida. Activalo para ver la ubicación GPS de la flota Sullair.",
             )
             if show_dbsf_live:
-                _dbsf_res = fetch_dbsmartfleet_vehicles(
+                _dbsf_res = _dbsf_live_prefetched or fetch_dbsmartfleet_vehicles(
                     gdf=gdf_completo,
                     col_nombre=COL_NOMBRE,
                     col_operadora=COL_OPERADORA,
@@ -1700,7 +1727,13 @@ with st.sidebar:
                     key="rad_dbsf_commercial",
                 )
 
-                _dbsf_cli_opts = sorted({str(v.get("client_description") or "").strip() for v in dbsf_vehicles_all if v.get("client_description")})
+                _dbsf_cli_opts = sorted(
+                    {
+                        str(v.get("client_canonical") or normalize_company_name(str(v.get("client_description") or ""))).strip()
+                        for v in dbsf_vehicles_all
+                        if v.get("client_description") or v.get("client_canonical")
+                    }
+                )
                 _dbsf_br_opts = sorted(
                     {
                         str(x).strip()
@@ -1751,8 +1784,8 @@ with st.sidebar:
             if st.toggle(wms_cfg["label"], value=False, key=f"tog_{wms_cfg['key']}"):
                 active_wms_layers.append(wms_cfg["layer"])
 
-    # Botón discreto para limpiar filtros
-    if st.button("↺ Limpiar filtros", key="btn_reset_filters_only", use_container_width=True):
+    # Callback seguro para limpiar filtros (evita StreamlitWidgetAlreadyInstantiatedError)
+    def _reset_filtros_sidebar():
         for k_clr in ["flt_provincias", "flt_fleet_empresas", "flt_fleet_yacs", "flt_fleet_familias", "flt_dbsf_clients", "flt_dbsf_branches", "flt_dbsf_models"]:
             st.session_state[k_clr] = []
         st.session_state["pm_fixed_subtypes_sel"] = list(FIXED_FACILITY_TYPES)
@@ -1770,7 +1803,13 @@ with st.sidebar:
         st.session_state.map_center = CENTRO_DEFECTO
         st.session_state.map_zoom = 7
         st.session_state._skip_viewport_sync = True
-        st.rerun()
+
+    st.button(
+        "↺ Limpiar filtros",
+        key="btn_reset_filters_only",
+        use_container_width=True,
+        on_click=_reset_filtros_sidebar,
+    )
 
     st.divider()
 
@@ -1838,16 +1877,16 @@ if flt_yacimientos:
         auto_legend.append((leg_lbl, c_hex))
 elif flt_empresas:
     op_color_map = {
-        op_name.lower(): SELECTION_COLORS[idx_o % len(SELECTION_COLORS)]
+        normalize_company_name(op_name).lower(): SELECTION_COLORS[idx_o % len(SELECTION_COLORS)]
         for idx_o, op_name in enumerate(flt_empresas)
     }
-    for op_name in flt_empresas:
-        auto_legend.append((op_name, op_color_map[op_name.lower()]))
+    for idx_o, op_name in enumerate(flt_empresas):
+        auto_legend.append((op_name, SELECTION_COLORS[idx_o % len(SELECTION_COLORS)]))
     for _, row_a in gdf_scope_prov.iterrows():
         a_nom = str(row_a.get(COL_NOMBRE, "")).strip()
-        a_op = str(row_a.get(COL_OPERADORA, "")).strip()
-        if a_op.lower() in op_color_map and a_nom:
-            auto_area_colors[a_nom] = op_color_map[a_op.lower()]
+        a_op_can = normalize_company_name(str(row_a.get(COL_OPERADORA, "")).strip()).lower()
+        if a_op_can in op_color_map and a_nom:
+            auto_area_colors[a_nom] = op_color_map[a_op_can]
 
 # Filtrar polígonos visibles por provincia (si se eligieron provincias)
 gdf_mapa_visible = (
