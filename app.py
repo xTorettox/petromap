@@ -632,11 +632,34 @@ def cargar_datos():
         except Exception:
             pass
 
+    def _ensure_polygonal_geom(geom):
+        if geom is None or geom.is_empty:
+            return None
+        gtype = getattr(geom, "geom_type", "")
+        if gtype in ("Polygon", "MultiPolygon"):
+            return geom
+        if gtype == "GeometryCollection":
+            polys = []
+            for sub in getattr(geom, "geoms", []):
+                if sub.geom_type == "Polygon" and not sub.is_empty:
+                    polys.append(sub)
+                elif sub.geom_type == "MultiPolygon" and not sub.is_empty:
+                    polys.extend([p for p in sub.geoms if not p.is_empty])
+            if not polys:
+                return None
+            if len(polys) == 1:
+                return polys[0]
+            from shapely.geometry import MultiPolygon
+            return MultiPolygon(polys)
+        return None
+
     gdf = gdf[gdf.geometry.notnull() & ~gdf.geometry.is_empty].copy()
     try:
         gdf["geometry"] = gdf["geometry"].make_valid()
     except Exception:
         pass
+    gdf["geometry"] = gdf["geometry"].apply(_ensure_polygonal_geom)
+    gdf = gdf[gdf.geometry.notnull() & ~gdf.geometry.is_empty].copy()
 
     for col in gdf.columns:
         if pd.api.types.is_datetime64_any_dtype(gdf[col]):
@@ -669,6 +692,8 @@ def cargar_datos():
     gdf_simplificado = gdf.copy()
     try:
         gdf_simplificado["geometry"] = gdf.geometry.simplify(tolerance=0.0005, preserve_topology=True)
+        gdf_simplificado["geometry"] = gdf_simplificado["geometry"].apply(_ensure_polygonal_geom)
+        gdf_simplificado = gdf_simplificado[gdf_simplificado.geometry.notnull() & ~gdf_simplificado.geometry.is_empty].copy()
     except Exception:
         pass
 
