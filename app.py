@@ -1946,7 +1946,7 @@ else:
     tile_attr = "Cartografía HD &copy; Google Maps / SullApps GIS"
 
 tooltip_fields = [COL_NOMBRE, COL_OPERADORA, "provincia"] if "provincia" in gdf_mapa_visible.columns else [COL_NOMBRE, COL_OPERADORA]
-tooltip_aliases = ["🛢️ Área:", "🏢 Operadora:", "🗺️ Provincia:"] if "provincia" in gdf_mapa_visible.columns else ["🛢️ Área:", "🏢 Operadora:"]
+tooltip_aliases = ["Área:", "Operadora:", "Prov.:"] if "provincia" in gdf_mapa_visible.columns else ["Área:", "Operadora:"]
 
 _pres_mode = bool(st.session_state.get("pm_presentation_mode", False))
 
@@ -2032,10 +2032,16 @@ def _construir_mapa_folium(include_dbsf: bool = False) -> folium.Map:
         tooltip=folium.GeoJsonTooltip(
             fields=tooltip_fields,
             aliases=tooltip_aliases,
+            sticky=True,
+            opacity=0.9,
             style=(
-                "background-color: #0F172A; color: #F8FAFC; border: 1px solid #38BDF8; border-radius: 6px; padding: 6px 10px; font-family: sans-serif;"
+                "background-color: rgba(15, 23, 42, 0.72); color: #F8FAFC; border: 1px solid rgba(56, 189, 248, 0.45); "
+                "backdrop-filter: blur(4px); -webkit-backdrop-filter: blur(4px); border-radius: 6px; "
+                "padding: 4px 8px; font-size: 11px; line-height: 1.25; max-width: 220px; font-family: system-ui, -apple-system, sans-serif;"
                 if es_modo_oscuro
-                else "background-color: #FFFFFF; color: #1F2937; border: 1px solid #006837; border-radius: 6px; padding: 6px 10px; font-family: sans-serif;"
+                else "background-color: rgba(255, 255, 255, 0.80); color: #0F172A; border: 1px solid rgba(0, 104, 55, 0.35); "
+                "backdrop-filter: blur(4px); -webkit-backdrop-filter: blur(4px); border-radius: 6px; "
+                "padding: 4px 8px; font-size: 11px; line-height: 1.25; max-width: 220px; font-family: system-ui, -apple-system, sans-serif;"
             ),
         ),
     ).add_to(m)
